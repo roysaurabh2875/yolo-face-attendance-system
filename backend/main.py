@@ -7,9 +7,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
 
 # Import academic_models first to ensure all tables are registered
 import backend.academic_models
@@ -17,7 +18,7 @@ import backend.models
 import backend.auth_models
 import backend.schedule_models
 
-from backend.database import test_connection
+from backend.database import test_connection, get_db
 from backend.academic_routes import router as academic_router
 from backend.attendance_routes import router as attendance_router
 from backend.session_routes import router as session_router
@@ -35,6 +36,13 @@ from backend.auth_routes import router as auth_router, login, LoginRequest
 from backend.account_routes import router as account_router
 from backend.teacher_dashboard_routes import router as teacher_dashboard_router
 from backend.live_api_routes import router as live_api_router
+from backend.batch_routes import router as batch_router, ensure_batch_schema
+
+# Ensure batch tables & attendance_sessions.batch_id column exist
+try:
+    ensure_batch_schema()
+except Exception as _ex:
+    print(f"Warning: ensure_batch_schema deferred: {_ex}")
 
 app = FastAPI(
     title="YOLO Face Scanner Attendance System API",
@@ -52,14 +60,13 @@ app.add_middleware(
 )
 
 # Mount static photos directory
-photos_dir = Path("F:/Yolo Face Scanner/yolo-face-scanner-attendance-system/public/student-photos")
-if not photos_dir.is_dir():
-    photos_dir = PROJECT_ROOT / "frontend" / "public" / "student-photos"
+photos_dir = PROJECT_ROOT / "frontend" / "public" / "student-photos"
 if photos_dir.is_dir():
     app.mount("/student-photos", StaticFiles(directory=str(photos_dir)), name="student-photos")
 
 # Include core system routers
 app.include_router(live_api_router)
+app.include_router(batch_router)
 app.include_router(session_router)
 app.include_router(academic_router)
 app.include_router(attendance_router)
@@ -80,8 +87,7 @@ app.include_router(teacher_dashboard_router)
 
 # API v1 alias for login
 @app.post("/api/v1/auth/login")
-def api_v1_login(data: LoginRequest, db=Depends(backend.database.get_db) if "Depends" in globals() else None):
-    from fastapi import Depends
+def api_v1_login(data: LoginRequest, db: Session = Depends(get_db)):
     return login(data, db)
 
 

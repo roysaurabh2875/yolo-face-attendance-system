@@ -10,14 +10,14 @@ from typing import Optional, List, Dict, Any
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, status, Response
+from fastapi import APIRouter, Depends, HTTPException, status, Response, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func, desc
 from sqlalchemy.orm import Session
 
 from backend.database import get_db, SessionLocal
-from backend.models import Student, AttendanceSession, Attendance, AttendanceAudit, Subject, Enrollment
+from backend.models import Student, AttendanceSession, Attendance, AttendanceAudit, Subject, Enrollment, Batch, BatchStudent
 from backend.academic_models import Teacher, AcademicClass, TeachingAssignment, ClassStudentAssignment, Classroom, Timetable
 from backend.schedule_models import AttendanceSessionSchedule, AttendanceSessionRoster
 from backend.auth_models import UserAccount
@@ -102,24 +102,92 @@ def system_health():
 
 
 # -------------------------------------------------------------
+# Batch Helper Functions
+# -------------------------------------------------------------
+def _get_student_batches_map(db: Session) -> Dict[str, List[Dict[str, Any]]]:
+    rows = (
+        db.query(BatchStudent.student_id, Batch.batch_id, Batch.batch_code, Batch.batch_name)
+        .join(Batch, BatchStudent.batch_id == Batch.batch_id)
+        .order_by(Batch.batch_code.asc())
+        .all()
+    )
+    mapping: Dict[str, List[Dict[str, Any]]] = {}
+    for sid, bid, bcode, bname in rows:
+        mapping.setdefault(sid, []).append({
+            "batch_id": bid,
+            "batch_code": bcode,
+            "batch_name": bname,
+        })
+    return mapping
+
+
+def _get_session_students(db: Session, session: Optional[AttendanceSession]) -> List[Student]:
+    if session and session.batch_id is not None:
+        return (
+            db.query(Student)
+            .join(BatchStudent, BatchStudent.student_id == Student.student_id)
+            .filter(BatchStudent.batch_id == session.batch_id, Student.is_active == True)
+            .order_by(Student.roll_number.asc())
+            .all()
+        )
+    return db.query(Student).filter(Student.is_active == True).order_by(Student.roll_number.asc()).all()
+
+
+def _get_session_batch_info(db: Session, session: Optional[AttendanceSession]) -> Dict[str, Any]:
+    if session and session.batch_id is not None:
+        b = db.get(Batch, session.batch_id)
+        if b:
+            return {
+                "batch_id": b.batch_id,
+                "batch_code": b.batch_code,
+                "batch_name": b.batch_name,
+            }
+    return {
+        "batch_id": None,
+        "batch_code": session.section if session and session.section else "ALL",
+        "batch_name": f"Batch {session.section}" if session and session.section else "All Students",
+    }
+
+
+def _get_enrolled_embedding_ids() -> set:
+    student_ids, _, _ = get_face_embeddings()
+    return set(str(sid) for sid in student_ids) if student_ids is not None else set()
+
+
+# -------------------------------------------------------------
 # 2. Registered Students
 # -------------------------------------------------------------
 @router.get("/api/students")
-def get_students(db: Session = Depends(get_db)):
-    students = db.query(Student).all()
+def get_students(
+    batch_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Student)
+    if batch_id is not None:
+        q = q.join(BatchStudent, BatchStudent.student_id == Student.student_id).filter(
+            BatchStudent.batch_id == batch_id
+        )
+    students = q.order_by(Student.roll_number.asc()).all()
     _, _, lookup = get_face_embeddings()
+    emb_ids = _get_enrolled_embedding_ids()
+    batches_map = _get_student_batches_map(db)
 
     # Calculate real-time cumulative attendance from posted/finalized sessions
-    total_finalized = db.query(AttendanceSession).filter(AttendanceSession.status == "FINALIZED").count()
+    sess_q = db.query(AttendanceSession).filter(AttendanceSession.status == "FINALIZED")
+    if batch_id is not None:
+        sess_q = sess_q.filter(AttendanceSession.batch_id == batch_id)
+    total_finalized = sess_q.count()
+
     attended_counts = {}
     if total_finalized > 0:
-        rows = (
+        att_q = (
             db.query(Attendance.student_id, func.count(Attendance.attendance_id))
             .join(AttendanceSession, Attendance.session_id == AttendanceSession.session_id)
             .filter(AttendanceSession.status == "FINALIZED", Attendance.status == "PRESENT")
-            .group_by(Attendance.student_id)
-            .all()
         )
+        if batch_id is not None:
+            att_q = att_q.filter(AttendanceSession.batch_id == batch_id)
+        rows = att_q.group_by(Attendance.student_id).all()
         attended_counts = {r[0]: r[1] for r in rows}
 
     res = []
@@ -127,6 +195,8 @@ def get_students(db: Session = Depends(get_db)):
         info = lookup.get(s.student_id, {})
         attended = attended_counts.get(s.student_id, 0)
         pct = round((attended / total_finalized) * 100, 1) if total_finalized > 0 else 0.0
+        s_batches = batches_map.get(s.student_id, [])
+        primary_batch = s_batches[0] if s_batches else None
         res.append({
             "id": s.student_id,
             "rollNumber": s.roll_number,
@@ -134,15 +204,19 @@ def get_students(db: Session = Depends(get_db)):
             "email": info.get("email", f"{s.roll_number.lower()}@students.college.edu"),
             "avatarUrl": f"/student-photos/{s.student_id}.jpg",
             "photoUrl": f"/api/students/{s.student_id}/photo",
-            "classId": "SU1",
-            "className": "III SU-1",
-            "section": s.section or "SU-1",
+            "classId": primary_batch["batch_code"] if primary_batch else (s.section or "UNASSIGNED"),
+            "className": primary_batch["batch_name"] if primary_batch else (s.department or "Unassigned"),
+            "section": s.section or "",
             "department": s.department or "CSE",
+            "isActive": bool(s.is_active),
+            "batches": s_batches,
+            "batchIds": [b["batch_id"] for b in s_batches],
+            "batchCodes": [b["batch_code"] for b in s_batches],
             "overallAttendancePercentage": pct,
             "totalLecturesAttended": attended,
             "totalLecturesConducted": total_finalized,
-            "faceRegistered": s.student_id in lookup or True,
-            "faceEmbeddingId": f"EMB-512D-{s.roll_number}"
+            "faceRegistered": s.student_id in emb_ids,
+            "faceEmbeddingId": f"EMB-512D-{s.roll_number}" if s.student_id in emb_ids else "NOT ENROLLED"
         })
     return res
 
@@ -154,28 +228,47 @@ def get_student_photo(student_id: str, db: Session = Depends(get_db)):
     if enroll_photo.is_file():
         return FileResponse(str(enroll_photo), media_type="image/jpeg")
 
-    # 2. Check by student_id or roll number in DB
+    # 2. Check frontend public photos
+    pub_photo = PROJECT_DIR / "frontend" / "public" / "student-photos" / f"{student_id}.jpg"
+    if pub_photo.is_file():
+        return FileResponse(str(pub_photo), media_type="image/jpeg")
+
+    # 3. Check by student_id or roll number in DB
     student = db.query(Student).filter(
         (Student.student_id == student_id) | (Student.roll_number == student_id)
     ).first()
+
+    images_2025_dir = PROJECT_DIR / "images" / "2025"
 
     if student:
         enroll_photo2 = PRIVATE_DIR / "enrollment" / student.student_id / "1.jpg"
         if enroll_photo2.is_file():
             return FileResponse(str(enroll_photo2), media_type="image/jpeg")
 
+        if images_2025_dir.is_dir():
+            for ext in (".jpg", ".JPG", ".jpeg", ".png", ".PNG"):
+                cand = images_2025_dir / f"{student.roll_number}{ext}"
+                if cand.is_file():
+                    media = "image/png" if ext.lower() == ".png" else "image/jpeg"
+                    return FileResponse(str(cand), media_type=media)
+
         bulk_dir = PROJECT_DIR / "bulk_enrollment" / "photos"
         matches = list(bulk_dir.glob(f"{student.roll_number}*"))
         if matches and matches[0].is_file():
             return FileResponse(str(matches[0]), media_type="image/jpeg")
 
-    # 3. Direct glob in bulk photos
+    # 4. Direct lookup in images/2025 and bulk photos
+    if images_2025_dir.is_dir():
+        matches = list(images_2025_dir.glob(f"{student_id}*"))
+        if matches and matches[0].is_file():
+            return FileResponse(str(matches[0]))
+
     bulk_dir = PROJECT_DIR / "bulk_enrollment" / "photos"
     matches = list(bulk_dir.glob(f"{student_id}*"))
     if matches and matches[0].is_file():
         return FileResponse(str(matches[0]), media_type="image/jpeg")
 
-    # 4. Fallback initials SVG
+    # 5. Fallback initials SVG
     initials = (student.name[:2] if student and student.name else student_id[:2]).upper()
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
       <rect width="64" height="64" rx="32" fill="#2563eb"/>
@@ -260,33 +353,76 @@ def get_student_attendance_history(student_id: str, db: Session = Depends(get_db
 
 
 # -------------------------------------------------------------
-# 3. Active Session Management
+# 3. Active Session Management (Batch-Aware)
 # -------------------------------------------------------------
-def get_or_create_active_session(db: Session) -> AttendanceSession:
-    # Look for ACTIVE or REVIEW session first
-    session = db.query(AttendanceSession).filter(
-        AttendanceSession.status.in_(["ACTIVE", "REVIEW"])
-    ).order_by(AttendanceSession.session_id.desc()).first()
+class SessionControlBody(BaseModel):
+    batch_id: Optional[int] = None
+    session_id: Optional[int] = None
+    subject_id: Optional[int] = None
+    subject_code: Optional[str] = None
+
+
+def _resolve_subject_id(db: Session, subject_id: Optional[int] = None, subject_code: Optional[str] = None) -> int:
+    if subject_id:
+        subj = db.get(Subject, subject_id)
+        if subj:
+            return subj.subject_id
+    if subject_code:
+        subj = db.query(Subject).filter(func.upper(Subject.subject_code) == subject_code.strip().upper()).first()
+        if subj:
+            return subj.subject_id
+    subj = db.query(Subject).order_by(Subject.subject_id.asc()).first()
+    return subj.subject_id if subj else 1
+
+
+def get_or_create_active_session(
+    db: Session,
+    batch_id: Optional[int] = None,
+    subject_id: Optional[int] = None,
+    subject_code: Optional[str] = None,
+) -> AttendanceSession:
+    # Look for ACTIVE or REVIEW session for the requested batch
+    q = db.query(AttendanceSession).filter(AttendanceSession.status.in_(["ACTIVE", "REVIEW"]))
+    if batch_id is not None:
+        q = q.filter(AttendanceSession.batch_id == batch_id)
+    session = q.order_by(AttendanceSession.session_id.desc()).first()
 
     if session:
         return session
 
-    # If all existing sessions are FINALIZED, create a new session for the next period
+    # Resolve target batch if none was specified (pick first active batch if available)
+    batch = db.get(Batch, batch_id) if batch_id is not None else None
+    if batch is None and batch_id is None:
+        batch = db.query(Batch).filter(Batch.is_active == True).order_by(Batch.batch_code.asc()).first()
+        if batch:
+            existing_for_first = (
+                db.query(AttendanceSession)
+                .filter(AttendanceSession.status.in_(["ACTIVE", "REVIEW"]), AttendanceSession.batch_id == batch.batch_id)
+                .order_by(AttendanceSession.session_id.desc())
+                .first()
+            )
+            if existing_for_first:
+                return existing_for_first
+
+    section_label = batch.batch_code if batch else "ALL"
+    subj_id = _resolve_subject_id(db, subject_id=subject_id, subject_code=subject_code)
+
     latest_today = db.query(AttendanceSession).filter(
-        AttendanceSession.session_date == date.today()
+        AttendanceSession.session_date == date.today(),
+        AttendanceSession.subject_id == subj_id,
+        AttendanceSession.section == section_label,
     ).order_by(AttendanceSession.period_number.desc()).first()
 
     next_period = (latest_today.period_number + 1) if latest_today else 1
-    subj = db.query(Subject).first()
-    subj_id = subj.subject_id if subj else 1
 
     new_session = AttendanceSession(
         subject_id=subj_id,
-        section="SU-1",
+        batch_id=batch.batch_id if batch else None,
+        section=section_label,
         session_date=date.today(),
         period_number=next_period,
         status="REVIEW",
-        started_at=None
+        started_at=datetime.now(timezone.utc)
     )
     db.add(new_session)
     db.commit()
@@ -295,10 +431,15 @@ def get_or_create_active_session(db: Session) -> AttendanceSession:
 
 
 @router.get("/api/sessions/active")
-def get_active_session_data(db: Session = Depends(get_db)):
-    session = get_or_create_active_session(db)
+def get_active_session_data(
+    batch_id: Optional[int] = Query(default=None),
+    subject_code: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    session = get_or_create_active_session(db, batch_id=batch_id, subject_code=subject_code)
     subject = db.get(Subject, session.subject_id)
-    students = db.query(Student).filter(Student.is_active == True).all()
+    batch_info = _get_session_batch_info(db, session)
+    students = _get_session_students(db, session)
 
     # Get attendance records for this session
     attendance_rows = db.query(Attendance).filter(Attendance.session_id == session.session_id).all()
@@ -328,9 +469,10 @@ def get_active_session_data(db: Session = Depends(get_db)):
             "studentId": s.student_id,
             "studentName": s.name,
             "rollNumber": s.roll_number,
-            "classId": "SU1",
-            "className": "III SU-1",
-            "section": s.section or "SU-1",
+            "classId": batch_info["batch_code"],
+            "className": batch_info["batch_name"],
+            "section": s.section or "",
+            "department": s.department or "CSE",
             "subjectCode": subject.subject_code if subject else "CP301",
             "subjectName": subject.subject_name if subject else "Competitive Programming",
             "date": session.session_date.isoformat(),
@@ -349,9 +491,12 @@ def get_active_session_data(db: Session = Depends(get_db)):
     return {
         "session": {
             "id": str(session.session_id),
-            "classId": "SU1",
-            "className": "III SU-1",
-            "section": session.section or "SU-1",
+            "batchId": batch_info["batch_id"],
+            "batchCode": batch_info["batch_code"],
+            "batchName": batch_info["batch_name"],
+            "classId": batch_info["batch_code"],
+            "className": batch_info["batch_name"],
+            "section": session.section or batch_info["batch_code"],
             "subjectCode": subject.subject_code if subject else "CP301",
             "subjectName": subject.subject_name if subject else "Competitive Programming",
             "date": session.session_date.isoformat(),
@@ -372,32 +517,56 @@ def get_active_session_data(db: Session = Depends(get_db)):
 
 
 @router.post("/api/sessions/start-active")
-def start_active_session(db: Session = Depends(get_db)):
-    session = get_or_create_active_session(db)
+def start_active_session(
+    body: Optional[SessionControlBody] = None,
+    db: Session = Depends(get_db),
+):
+    batch_id = body.batch_id if body else None
+    session_id = body.session_id if body else None
+    subject_id = body.subject_id if body else None
+    subject_code = body.subject_code if body else None
+
+    session = db.get(AttendanceSession, session_id) if session_id else None
+    if not session:
+        session = get_or_create_active_session(db, batch_id=batch_id, subject_id=subject_id, subject_code=subject_code)
     session.status = "ACTIVE"
     if not session.started_at:
         session.started_at = datetime.now(timezone.utc)
     db.commit()
-    return {"status": "success", "session_status": "in_progress", "session_id": session.session_id}
+    return {"status": "success", "session_status": "in_progress", "session_id": session.session_id, "batch_id": session.batch_id}
 
 
 @router.post("/api/sessions/pause-active")
-def pause_active_session(db: Session = Depends(get_db)):
-    session = get_or_create_active_session(db)
+def pause_active_session(
+    body: Optional[SessionControlBody] = None,
+    db: Session = Depends(get_db),
+):
+    batch_id = body.batch_id if body else None
+    session_id = body.session_id if body else None
+    session = db.get(AttendanceSession, session_id) if session_id else None
+    if not session:
+        session = get_or_create_active_session(db, batch_id=batch_id)
     session.status = "REVIEW"
     session.ended_at = datetime.now(timezone.utc)
     db.commit()
-    return {"status": "success", "session_status": "scheduled", "session_id": session.session_id}
+    return {"status": "success", "session_status": "scheduled", "session_id": session.session_id, "batch_id": session.batch_id}
 
 
 @router.post("/api/sessions/finalize-active")
-def finalize_active_session(db: Session = Depends(get_db)):
-    session = get_or_create_active_session(db)
+def finalize_active_session(
+    body: Optional[SessionControlBody] = None,
+    db: Session = Depends(get_db),
+):
+    batch_id = body.batch_id if body else None
+    session_id = body.session_id if body else None
+    session = db.get(AttendanceSession, session_id) if session_id else None
+    if not session:
+        session = get_or_create_active_session(db, batch_id=batch_id)
     session.status = "FINALIZED"
     session.ended_at = datetime.now(timezone.utc)
 
-    # Ensure all unmarked students are explicitly marked absent
-    students = db.query(Student).filter(Student.is_active == True).all()
+    # Ensure all unmarked students in THIS batch are explicitly marked absent
+    students = _get_session_students(db, session)
     existing_records = {a.student_id: a for a in db.query(Attendance).filter(Attendance.session_id == session.session_id).all()}
 
     for s in students:
@@ -410,31 +579,48 @@ def finalize_active_session(db: Session = Depends(get_db)):
                 marked_at=datetime.now(timezone.utc)
             ))
     db.commit()
-    return {"status": "success", "session_status": "finalized", "session_id": session.session_id}
+    return {"status": "success", "session_status": "finalized", "session_id": session.session_id, "batch_id": session.batch_id}
 
 
 @router.post("/api/sessions/submit-and-reset")
-def submit_and_reset_session(db: Session = Depends(get_db)):
+def submit_and_reset_session(
+    body: Optional[SessionControlBody] = None,
+    db: Session = Depends(get_db),
+):
     """
-    Submits current attendance session to permanent MySQL records, seals it as FINALIZED,
-    and initializes a clean next session so the system resets for the next class.
+    Submits current attendance session for the selected batch to permanent MySQL records,
+    seals it as FINALIZED, and initializes a clean next session for the same batch.
     """
-    # 1. Finalize the active or review session
-    session = db.query(AttendanceSession).filter(
-        AttendanceSession.status.in_(["ACTIVE", "REVIEW"])
-    ).order_by(AttendanceSession.session_id.desc()).first()
+    batch_id = body.batch_id if body else None
+    session_id = body.session_id if body else None
+    subject_id = body.subject_id if body else None
+    subject_code = body.subject_code if body else None
+
+    # 1. Resolve session to finalize
+    session = db.get(AttendanceSession, session_id) if session_id else None
+    if not session:
+        q = db.query(AttendanceSession).filter(AttendanceSession.status.in_(["ACTIVE", "REVIEW"]))
+        if batch_id is not None:
+            q = q.filter(AttendanceSession.batch_id == batch_id)
+        session = q.order_by(AttendanceSession.session_id.desc()).first()
 
     if not session:
-        session = db.query(AttendanceSession).order_by(AttendanceSession.session_id.desc()).first()
+        q = db.query(AttendanceSession)
+        if batch_id is not None:
+            q = q.filter(AttendanceSession.batch_id == batch_id)
+        session = q.order_by(AttendanceSession.session_id.desc()).first()
 
     prev_session_id = None
+    target_batch_id = batch_id if batch_id is not None else (session.batch_id if session else None)
+    target_subj_id = _resolve_subject_id(db, subject_id=subject_id or (session.subject_id if session else None), subject_code=subject_code)
+
     if session:
         session.status = "FINALIZED"
         session.ended_at = datetime.now(timezone.utc)
         prev_session_id = session.session_id
 
-        # Mark all unmarked students as absent
-        students = db.query(Student).filter(Student.is_active == True).all()
+        # Mark all unmarked students in THIS batch as absent
+        students = _get_session_students(db, session)
         existing_records = {
             a.student_id: a for a in db.query(Attendance).filter(Attendance.session_id == session.session_id).all()
         }
@@ -449,28 +635,39 @@ def submit_and_reset_session(db: Session = Depends(get_db)):
                 ))
         db.commit()
 
-    # 2. Create the next clean session
-    subj_id = session.subject_id if session else 1
-    next_period = (session.period_number + 1) if session else 1
+    # 2. Create the next clean session for the same batch
+    target_batch = db.get(Batch, target_batch_id) if target_batch_id is not None else None
+    section_label = target_batch.batch_code if target_batch else (session.section if session else "ALL")
+
+    latest_today = db.query(AttendanceSession).filter(
+        AttendanceSession.session_date == date.today(),
+        AttendanceSession.subject_id == target_subj_id,
+        AttendanceSession.section == section_label,
+    ).order_by(AttendanceSession.period_number.desc()).first()
+    next_period = (latest_today.period_number + 1) if latest_today else 1
 
     new_session = AttendanceSession(
-        subject_id=subj_id,
-        section="SU-1",
+        subject_id=target_subj_id,
+        batch_id=target_batch_id,
+        section=section_label,
         session_date=date.today(),
         period_number=next_period,
         status="REVIEW",
-        started_at=None
+        started_at=datetime.now(timezone.utc)
     )
     db.add(new_session)
     db.commit()
     db.refresh(new_session)
 
+    batch_label = target_batch.batch_name if target_batch else section_label
     return {
         "status": "success",
-        "message": "Current session submitted & finalized. System reset for next attendance session.",
+        "message": f"Attendance posted & finalized for {batch_label}. Ready for next session.",
         "previous_session_id": prev_session_id,
         "new_session_id": new_session.session_id,
-        "new_period": new_session.period_number
+        "new_period": new_session.period_number,
+        "batch_id": target_batch_id,
+        "batch_code": section_label,
     }
 
 
@@ -478,39 +675,59 @@ def submit_and_reset_session(db: Session = Depends(get_db)):
 # 4. Posted Attendance Records & Official Registers (Finalized Sessions Only)
 # -------------------------------------------------------------
 @router.get("/api/sessions/posted")
-def get_posted_sessions(db: Session = Depends(get_db)):
+def get_posted_sessions(
+    batch_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     """
     Returns all finalized attendance sessions posted by faculty.
     Attendance reports and registers can ONLY be viewed and downloaded from here.
     """
-    sessions = db.query(AttendanceSession).filter(
-        AttendanceSession.status == "FINALIZED"
-    ).order_by(AttendanceSession.session_id.desc()).all()
+    q = db.query(AttendanceSession).filter(AttendanceSession.status == "FINALIZED")
+    if batch_id is not None:
+        q = q.filter(AttendanceSession.batch_id == batch_id)
+    sessions = q.order_by(AttendanceSession.session_id.desc()).all()
 
+    batches_map = {b.batch_id: b for b in db.query(Batch).all()}
+    batch_counts = dict(
+        db.query(BatchStudent.batch_id, func.count(BatchStudent.student_id))
+        .join(Student, BatchStudent.student_id == Student.student_id)
+        .filter(Student.is_active == True)
+        .group_by(BatchStudent.batch_id)
+        .all()
+    )
     total_active_students = db.query(Student).filter(Student.is_active == True).count()
 
     results = []
     for s in sessions:
         subj = db.get(Subject, s.subject_id)
-        present_cnt = db.query(Attendance).filter(
-            Attendance.session_id == s.session_id,
-            Attendance.status == "PRESENT"
-        ).count()
-        absent_cnt = max(0, total_active_students - present_cnt)
-        rate = round((present_cnt / total_active_students * 100), 1) if total_active_students > 0 else 0.0
+        b = batches_map.get(s.batch_id) if s.batch_id is not None else None
+        roster_size = batch_counts.get(s.batch_id, 0) if b else total_active_students
+        att_rows = db.query(Attendance.status, func.count(Attendance.attendance_id)).filter(
+            Attendance.session_id == s.session_id
+        ).group_by(Attendance.status).all()
+        counts = dict(att_rows)
+        present_cnt = counts.get("PRESENT", 0)
+        if roster_size == 0:
+            roster_size = present_cnt + counts.get("ABSENT", 0)
+        absent_cnt = max(0, roster_size - present_cnt)
+        rate = round((present_cnt / roster_size * 100), 1) if roster_size > 0 else 0.0
 
         results.append({
             "id": f"SES-{s.session_id:03d}",
             "session_id": s.session_id,
+            "batch_id": s.batch_id,
+            "batch_code": b.batch_code if b else (s.section or "ALL"),
+            "batch_name": b.batch_name if b else (f"Batch {s.section}" if s.section else "All Students"),
             "subject_code": subj.subject_code if subj else "CP301",
             "subject_name": subj.subject_name if subj else "Competitive Programming",
-            "class_name": "III SU-1",
-            "section": s.section or "SU-1",
+            "class_name": b.batch_name if b else (s.section or "All"),
+            "section": b.batch_code if b else (s.section or "ALL"),
             "date": s.session_date.isoformat(),
             "time_slot": "09:30 AM - 12:15 PM",
             "period_number": s.period_number,
             "teacher_name": "Dr. Priya Sharma",
-            "total_students": total_active_students,
+            "total_students": roster_size,
             "present_count": present_cnt,
             "absent_count": absent_cnt,
             "attendance_rate": rate,
@@ -531,7 +748,8 @@ def get_posted_session_records(session_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Finalized attendance session not found")
 
     subj = db.get(Subject, session.subject_id)
-    students = db.query(Student).filter(Student.is_active == True).order_by(Student.roll_number.asc()).all()
+    batch_info = _get_session_batch_info(db, session)
+    students = _get_session_students(db, session)
     attendance_rows = {
         a.student_id: a for a in db.query(Attendance).filter(Attendance.session_id == session_id).all()
     }
@@ -548,7 +766,8 @@ def get_posted_session_records(session_id: int, db: Session = Depends(get_db)):
             "roll_number": s.roll_number,
             "student_name": s.name,
             "department": s.department or "CSE",
-            "section": s.section or "SU-1",
+            "section": s.section or "",
+            "batch_code": batch_info["batch_code"],
             "status": status,
             "source": source,
             "timestamp": timestamp,
@@ -560,6 +779,9 @@ def get_posted_session_records(session_id: int, db: Session = Depends(get_db)):
 
     return {
         "session_id": session_id,
+        "batch_id": batch_info["batch_id"],
+        "batch_code": batch_info["batch_code"],
+        "batch_name": batch_info["batch_name"],
         "date": session.session_date.isoformat(),
         "subject_name": subj.subject_name if subj else "Competitive Programming",
         "subject_code": subj.subject_code if subj else "CP301",
@@ -569,41 +791,55 @@ def get_posted_session_records(session_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/api/sessions/posted/master-csv")
-def get_master_attendance_csv(db: Session = Depends(get_db)):
+def get_master_attendance_csv(
+    batch_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     """
-    Generates and returns the authoritative Consolidated Master Attendance CSV 
-    matrix across all posted/finalized sessions. Directly queries MySQL database.
+    Generates and returns the authoritative Consolidated Master Attendance CSV
+    matrix across posted/finalized sessions (optionally filtered by batch).
     """
-    sessions = db.query(AttendanceSession).filter(
-        AttendanceSession.status == "FINALIZED"
-    ).order_by(AttendanceSession.session_id.asc()).all()
+    q = db.query(AttendanceSession).filter(AttendanceSession.status == "FINALIZED")
+    if batch_id is not None:
+        q = q.filter(AttendanceSession.batch_id == batch_id)
+    sessions = q.order_by(AttendanceSession.session_id.asc()).all()
 
     if not sessions:
         raise HTTPException(status_code=400, detail="No posted attendance sessions found to export")
 
-    students = db.query(Student).filter(Student.is_active == True).order_by(Student.roll_number.asc()).all()
+    batch_obj = db.get(Batch, batch_id) if batch_id is not None else None
+    if batch_obj:
+        students = (
+            db.query(Student)
+            .join(BatchStudent, BatchStudent.student_id == Student.student_id)
+            .filter(BatchStudent.batch_id == batch_id, Student.is_active == True)
+            .order_by(Student.roll_number.asc())
+            .all()
+        )
+    else:
+        students = db.query(Student).filter(Student.is_active == True).order_by(Student.roll_number.asc()).all()
+
     session_ids = [s.session_id for s in sessions]
 
     # Pre-fetch all attendance records for finalized sessions
     attendance_rows = db.query(Attendance).filter(Attendance.session_id.in_(session_ids)).all()
-    # Map (session_id, student_id) -> status
     att_map = {(a.session_id, a.student_id): (a.status or "ABSENT").upper() for a in attendance_rows}
-
-    # Fetch subjects map
     subjects_map = {sub.subject_id: sub for sub in db.query(Subject).all()}
+    batches_map = {b.batch_id: b for b in db.query(Batch).all()}
 
-    # Headers
     headers = [
         "Roll Number",
         "Student Name",
-        "Class",
-        "Section"
+        "Branch",
+        "Section",
     ]
     for s in sessions:
         sub = subjects_map.get(s.subject_id)
         sub_code = sub.subject_code if sub else f"SUB{s.subject_id}"
+        b = batches_map.get(s.batch_id) if s.batch_id else None
+        b_label = b.batch_code if b else (s.section or "ALL")
         d_str = s.session_date.strftime("%Y-%m-%d") if s.session_date else "N/A"
-        headers.append(f"SES-{s.session_id:03d} ({sub_code} - {d_str} P{s.period_number})")
+        headers.append(f"SES-{s.session_id:03d} ({b_label} - {sub_code} - {d_str} P{s.period_number})")
 
     headers.extend([
         "Total Classes Attended",
@@ -619,13 +855,13 @@ def get_master_attendance_csv(db: Session = Depends(get_db)):
         row = [
             f'"{s.roll_number}"',
             f'"{s.name}"',
-            '"III SU-1"',
-            f'"{s.section or "SU-1"}"'
+            f'"{s.department or "CSE"}"',
+            f'"{s.section or ""}"',
         ]
         attended_count = 0
         for sess in sessions:
-            status = att_map.get((sess.session_id, s.student_id), "ABSENT")
-            if status == "PRESENT":
+            st = att_map.get((sess.session_id, s.student_id), "ABSENT")
+            if st == "PRESENT":
                 attended_count += 1
                 row.append('"PRESENT"')
             else:
@@ -643,11 +879,12 @@ def get_master_attendance_csv(db: Session = Depends(get_db)):
         csv_rows.append(",".join(row))
 
     csv_content = "\r\n".join(csv_rows)
+    fname_tag = batch_obj.batch_code if batch_obj else "ALL_BATCHES"
     return Response(
         content=csv_content,
         media_type="text/csv",
         headers={
-            "Content-Disposition": f'attachment; filename="Master_Semester_Attendance_Register_III_SU1_{date.today().isoformat()}.csv"'
+            "Content-Disposition": f'attachment; filename="Master_Attendance_Register_{fname_tag}_{date.today().isoformat()}.csv"'
         }
     )
 
@@ -868,6 +1105,38 @@ def detect_frame_yolo(body: DetectFrameBody, db: Session = Depends(get_db)):
                     student_id = matched_student.get("student_id")
                     student_name = matched_student.get("name")
                     roll_number = matched_student.get("roll_number")
+
+                    # Check if student belongs to the active session's batch (when batch is set)
+                    in_session_batch = True
+                    batch_label = ""
+                    if session and session.batch_id is not None:
+                        b_row = db.query(BatchStudent).filter(
+                            BatchStudent.batch_id == session.batch_id,
+                            BatchStudent.student_id == student_id,
+                        ).first()
+                        if not b_row:
+                            in_session_batch = False
+                            b_obj = db.get(Batch, session.batch_id)
+                            batch_label = b_obj.batch_code if b_obj else (session.section or "")
+
+                    if not in_session_batch:
+                        detections.append({
+                            "id": f"det-wb-{i}-{int(time.time()*1000)}",
+                            "student_id": student_id,
+                            "name": student_name,
+                            "roll_number": roll_number,
+                            "label": f"{student_name} [{roll_number}]",
+                            "confidence": f"{matched_conf * 100:.1f}%",
+                            "confidence_score": matched_conf,
+                            "attendance_state": "wrong_batch",
+                            "message": f"Not in Batch {batch_label}",
+                            "x": round(x_pct, 1),
+                            "y": round(y_pct, 1),
+                            "w": round(w_pct, 1),
+                            "h": round(h_pct, 1),
+                            "status": "low_confidence"
+                        })
+                        continue
 
                     attendance_state = "marked_now"
                     # Mark present in database session
@@ -1094,7 +1363,7 @@ def admin_register_student(body: StudentCreateBody, db: Session = Depends(get_db
                 global _face_app
                 if _face_app is None:
                     from insightface.app import FaceAnalysis
-                    _face_app = FaceAnalysis(name="buffalo_s", providers=["CPUExecutionProvider"])
+                    _face_app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"], allowed_modules=["detection", "recognition"])
                     _face_app.prepare(ctx_id=-1, det_size=(640, 640))
                 faces = _face_app.get(frame)
                 if faces and len(faces) > 0:
@@ -1166,7 +1435,7 @@ def admin_enroll_face(student_id: str, body: EnrollFaceBody, db: Session = Depen
     if _face_app is None:
         try:
             from insightface.app import FaceAnalysis
-            _face_app = FaceAnalysis(name="buffalo_s", providers=["CPUExecutionProvider"])
+            _face_app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"], allowed_modules=["detection", "recognition"])
             _face_app.prepare(ctx_id=-1, det_size=(640, 640))
         except Exception as ex:
             raise HTTPException(status_code=500, detail=f"InsightFace model unavailable: {ex}")
@@ -1249,9 +1518,20 @@ def toggle_student_status(student_id: str, db: Session = Depends(get_db)):
 @router.get("/api/admin/sessions/all")
 def get_all_admin_sessions(db: Session = Depends(get_db)):
     sessions = db.query(AttendanceSession).order_by(AttendanceSession.session_id.desc()).all()
+    batches_map = {b.batch_id: b for b in db.query(Batch).all()}
+    batch_counts = dict(
+        db.query(BatchStudent.batch_id, func.count(BatchStudent.student_id))
+        .join(Student, BatchStudent.student_id == Student.student_id)
+        .filter(Student.is_active == True)
+        .group_by(BatchStudent.batch_id)
+        .all()
+    )
+    total_active_students = db.query(Student).filter(Student.is_active == True).count()
+
     results = []
     for s in sessions:
         subj = db.get(Subject, s.subject_id)
+        b = batches_map.get(s.batch_id) if s.batch_id is not None else None
         present_cnt = db.query(Attendance).filter(
             Attendance.session_id == s.session_id,
             Attendance.status == "PRESENT"
@@ -1260,18 +1540,20 @@ def get_all_admin_sessions(db: Session = Depends(get_db)):
             Attendance.session_id == s.session_id,
             Attendance.status == "ABSENT"
         ).count()
-        total_cnt = present_cnt + absent_cnt
-        if total_cnt == 0:
-            total_cnt = 110
-            absent_cnt = 110
+        roster_cnt = batch_counts.get(s.batch_id, 0) if b else total_active_students
+        total_cnt = max(roster_cnt, present_cnt + absent_cnt)
+        absent_cnt = max(0, total_cnt - present_cnt)
 
         results.append({
             "session_id": s.session_id,
             "id": f"SES-{s.session_id:03d}",
+            "batch_id": s.batch_id,
+            "batch_code": b.batch_code if b else (s.section or "ALL"),
+            "batch_name": b.batch_name if b else (f"Batch {s.section}" if s.section else "All Students"),
             "subject_code": subj.subject_code if subj else "CP301",
             "subject_name": subj.subject_name if subj else "Competitive Programming",
-            "class_name": "III SU-1",
-            "section": s.section or "SU-1",
+            "class_name": b.batch_name if b else (s.section or "All"),
+            "section": b.batch_code if b else (s.section or "ALL"),
             "date": s.session_date.isoformat() if s.session_date else "",
             "time_slot": "09:30 AM - 12:15 PM",
             "period_number": s.period_number,
@@ -1318,7 +1600,7 @@ def admin_finalize_session(session_id: int, db: Session = Depends(get_db)):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
-    active_students = db.query(Student).filter(Student.is_active == True).all()
+    active_students = _get_session_students(db, session)
     existing_attendance = {
         a.student_id: a for a in db.query(Attendance).filter(Attendance.session_id == session_id).all()
     }
@@ -1733,9 +2015,13 @@ def delete_admin_student(student_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Student not found")
 
     roll = student.roll_number
-    # Remove enrollments & class student assignments
+    # Remove batch assignments, enrollments, class student assignments, attendance audits & attendance
+    db.query(BatchStudent).filter(BatchStudent.student_id == student_id).delete()
     db.query(Enrollment).filter(Enrollment.student_id == student_id).delete()
     db.query(ClassStudentAssignment).filter(ClassStudentAssignment.student_id == student_id).delete()
+    att_ids = [r[0] for r in db.query(Attendance.attendance_id).filter(Attendance.student_id == student_id).all()]
+    if att_ids:
+        db.query(AttendanceAudit).filter(AttendanceAudit.attendance_id.in_(att_ids)).delete(synchronize_session=False)
     db.query(Attendance).filter(Attendance.student_id == student_id).delete()
     db.delete(student)
     db.commit()

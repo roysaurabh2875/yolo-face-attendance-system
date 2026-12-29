@@ -23,6 +23,10 @@ if /i not "%confirm%"=="YES" (
 
 echo.
 echo Performing complete system purge...
-"F:\Saurabh\Project\ATTENDANCE_FACE\.venv\Scripts\python.exe" "F:\Saurabh\Project\ATTENDANCE_FACE\backend\reset_database_and_biometrics.py"
+if exist "%~dp0.venv_new\Scripts\python.exe" (
+    "%~dp0.venv_new\Scripts\python.exe" "%~dp0backend\reset_database_and_biometrics.py"
+) else (
+    "%~dp0.venv\Scripts\python.exe" "%~dp0backend\reset_database_and_biometrics.py"
+)
 echo.
 pause

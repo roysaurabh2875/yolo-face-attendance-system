@@ -35,6 +35,10 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     presentCount,
     absentCount,
     attendancePercentage,
+    batches,
+    selectedBatchId,
+    setSelectedBatchId,
+    selectedBatch,
     selectedClassId,
     setSelectedClassId,
     selectedSection,
@@ -49,6 +53,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     startSession,
     finalizeSession,
     submitAndResetAttendance,
+    refreshData,
     auditLogs,
     currentSession,
     students,
@@ -162,26 +167,33 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             </div>
           </div>
 
-          {/* Class & Section */}
+          {/* Batch Selector */}
           <div>
             <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-              Class & Section
+              Batch
             </label>
             <select
-              value={`${selectedClassId}|${selectedSection}`}
+              value={selectedBatchId ?? ''}
               onChange={(e) => {
-                const [cId, sec] = e.target.value.split('|');
-                setSelectedClassId(cId);
-                setSelectedSection(sec);
+                const val = e.target.value ? parseInt(e.target.value, 10) : null;
+                setSelectedBatchId(val);
+                const chosen = batches.find((b) => b.batch_id === val);
+                if (chosen) {
+                  setSelectedClassId(chosen.batch_code);
+                  setSelectedSection(chosen.batch_code);
+                }
+                refreshData(val);
               }}
-              className="w-full text-xs font-medium py-2 px-3 bg-slate-50 border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+              className="w-full text-xs font-semibold py-2 px-3 bg-blue-50/70 border border-blue-200 text-blue-950 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500"
             >
-              {CLASSES_LIST.map((c) =>
-                (c.sections || []).map((sec) => (
-                  <option key={`${c.id}-${sec}`} value={`${c.id}|${sec}`}>
-                    {c.name} ({sec})
+              {batches.length > 0 ? (
+                batches.map((b) => (
+                  <option key={b.batch_id} value={b.batch_id}>
+                    {b.batch_name} ({b.batch_code}) — {b.student_count} students
                   </option>
                 ))
+              ) : (
+                <option value="">All Enrolled Students</option>
               )}
             </select>
           </div>
@@ -238,11 +250,11 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             <div className="flex items-center gap-2">
               <h3 className="font-bold text-sm text-white">Lecture Attendance Submission Portal</h3>
               <span className="text-[11px] font-mono bg-blue-500/20 text-blue-300 border border-blue-400/30 px-2 py-0.5 rounded">
-                Session {currentSession.id} · {presentCount} Present
+                {selectedBatch ? `${selectedBatch.batch_name}` : `Session ${currentSession.id}`} · {presentCount}/{totalStudentsCount} Present
               </span>
             </div>
             <p className="text-xs text-slate-300 mt-1">
-              After completing the attendance session, click <strong className="text-emerald-300">"Submit Attendance"</strong> to permanently save this session's records in MySQL and reset the system for the next class.
+              After completing the attendance session for <strong className="text-blue-200">{selectedBatch?.batch_name || 'the selected batch'}</strong>, click <strong className="text-emerald-300">"Submit Attendance"</strong> to permanently save this session's records in MySQL and reset the system for the next class.
             </p>
           </div>
         </div>
@@ -269,7 +281,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             </p>
           </div>
           <span className="text-[11px] font-mono font-medium text-slate-500 bg-slate-100 px-2.5 py-1 rounded-md">
-            Roster: III SU-1 (110 Students)
+            Roster: {selectedBatch ? `${selectedBatch.batch_code} (${totalStudentsCount} Students)` : `All (${students.length} Students)`}
           </span>
         </div>
 
@@ -398,8 +410,8 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             <span className="text-xs text-slate-500 ml-2">students</span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
-            <span>{currentClass.name}</span>
-            <span className="font-semibold text-slate-700">{selectedSection}</span>
+            <span>{selectedBatch ? selectedBatch.batch_name : 'All Batches'}</span>
+            <span className="font-semibold text-slate-700">{selectedBatch?.batch_code || selectedSection}</span>
           </div>
         </div>
 

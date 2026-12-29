@@ -62,6 +62,53 @@ class Enrollment(Base):
     )
 
 
+class Batch(Base):
+    __tablename__ = "batches"
+
+    batch_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    batch_code: Mapped[str] = mapped_column(
+        String(40), unique=True, nullable=False
+    )
+    batch_name: Mapped[str] = mapped_column(
+        String(120), nullable=False
+    )
+    description: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+
+
+class BatchStudent(Base):
+    __tablename__ = "batch_students"
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batches.batch_id", ondelete="CASCADE"),
+        nullable=False
+    )
+    student_id: Mapped[str] = mapped_column(
+        ForeignKey("students.student_id", ondelete="CASCADE"),
+        nullable=False
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id", "student_id",
+            name="uq_batch_student"
+        ),
+    )
+
+
 class AttendanceSession(Base):
     __tablename__ = "attendance_sessions"
 
@@ -70,6 +117,10 @@ class AttendanceSession(Base):
     )
     subject_id: Mapped[int] = mapped_column(
         ForeignKey("subjects.subject_id"), nullable=False
+    )
+    batch_id: Mapped[int | None] = mapped_column(
+        ForeignKey("batches.batch_id", ondelete="SET NULL"),
+        nullable=True
     )
     section: Mapped[str] = mapped_column(String(20))
     session_date: Mapped[date] = mapped_column(Date)

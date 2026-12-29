@@ -1,5 +1,6 @@
 # Python Virtual Environment
 .venv/
+.venv_new/
 venv/
 ENV/
 env/
@@ -34,11 +35,12 @@ jwt_secret.key
 *.pem
 *.key
 
-# Student Biometric Photographs (Keep Private!)
+# Student Biometric Photographs & Rosters (Keep Private!)
 bulk_enrollment/photos/
 frontend/public/student-photos/
 public/student-photos/
 data/student_photos/
+images/
 
 # Operating System & IDE Files
 .DS_Store

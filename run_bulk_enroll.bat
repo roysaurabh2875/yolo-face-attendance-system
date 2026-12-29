@@ -19,7 +19,11 @@ echo.
 echo Running AI Bulk Face Extraction and Database Enrollment...
 echo.
 
-"F:\Saurabh\Project\ATTENDANCE_FACE\.venv\Scripts\python.exe" "F:\Saurabh\Project\ATTENDANCE_FACE\ai\enrollment\bulk_enroll_all.py"
+if exist "%~dp0.venv_new\Scripts\python.exe" (
+    "%~dp0.venv_new\Scripts\python.exe" "%~dp0ai\enrollment\bulk_enroll_all.py"
+) else (
+    "%~dp0.venv\Scripts\python.exe" "%~dp0ai\enrollment\bulk_enroll_all.py"
+)
 
 echo.
 echo ============================================================

@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from urllib.parse import quote_plus
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -14,13 +14,19 @@ PRIVATE_DIR = (
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-# Load from Private dir first, then fallback to project dir
-if (PRIVATE_DIR / "database.env").is_file():
-    load_dotenv(PRIVATE_DIR / "database.env")
-elif (PROJECT_DIR / "database.env").is_file():
+# Load project database.env first, then fill missing or placeholder values from Private dir
+if (PROJECT_DIR / "database.env").is_file():
     load_dotenv(PROJECT_DIR / "database.env")
 elif (PROJECT_DIR / ".env").is_file():
     load_dotenv(PROJECT_DIR / ".env")
+
+if (PRIVATE_DIR / "database.env").is_file():
+    for _key, _val in dotenv_values(PRIVATE_DIR / "database.env").items():
+        if _val is None:
+            continue
+        _cur = os.getenv(_key)
+        if not _cur or (_cur.startswith("your_") and _cur.endswith("_here")):
+            os.environ[_key] = _val
 
 HOST = os.getenv("DB_HOST", "127.0.0.1").strip()
 PORT = os.getenv("DB_PORT", "3306").strip()

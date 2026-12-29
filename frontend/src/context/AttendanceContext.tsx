@@ -7,7 +7,8 @@ import {
   AuditLogEntry,
   SessionStatus,
   YoloDetectionAlert,
-  AuthUser 
+  AuthUser,
+  Batch
 } from '../types/attendance';
 import { 
   AUTHORIZED_TEACHERS, 
@@ -33,7 +34,7 @@ interface AttendanceContextType {
   currentTeacher: Teacher | null;
   teachersList: Teacher[];
   backendConnected: boolean;
-  refreshData: () => Promise<void>;
+  refreshData: (overrideBatchId?: number | null) => Promise<void>;
   login: (email: string, pass: string) => Promise<{ success: boolean; error?: string }>;
   registerTeacher: (data: {
     name: string;
@@ -48,6 +49,10 @@ interface AttendanceContextType {
   logout: () => void;
   
   // Active session filters
+  batches: Batch[];
+  selectedBatchId: number | null;
+  setSelectedBatchId: (id: number | null) => void;
+  selectedBatch: Batch | null;
   selectedClassId: string;
   setSelectedClassId: (val: string) => void;
   selectedSection: string;
@@ -134,6 +139,25 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
   const [teachersList, setTeachersList] = useState<Teacher[]>(AUTHORIZED_TEACHERS);
 
+  // Batches & Active Batch selection
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [selectedBatchId, setSelectedBatchIdState] = useState<number | null>(() => {
+    const saved = sessionStorage.getItem('yolo_selected_batch_id');
+    if (saved && /^\d+$/.test(saved)) return parseInt(saved, 10);
+    return null;
+  });
+
+  const setSelectedBatchId = useCallback((id: number | null) => {
+    setSelectedBatchIdState(id);
+    if (id != null) {
+      sessionStorage.setItem('yolo_selected_batch_id', String(id));
+    } else {
+      sessionStorage.removeItem('yolo_selected_batch_id');
+    }
+  }, []);
+
+  const selectedBatch = batches.find((b) => b.batch_id === selectedBatchId) || null;
+
   // Filters
   const [selectedClassId, setSelectedClassId] = useState('SU1');
   const [selectedSection, setSelectedSection] = useState('SU-1');
@@ -158,14 +182,14 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const loadRecentSessions = useCallback(async () => {
     try {
-      const data = await api.getPostedSessions();
+      const data = await api.getPostedSessions(selectedBatchId);
       if (Array.isArray(data)) {
         setRecentSessions(data);
       }
     } catch (err) {
       console.warn('Could not load recent posted sessions:', err);
     }
-  }, []);
+  }, [selectedBatchId]);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -183,10 +207,28 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   };
 
   // Sync data from FastAPI backend
-  const refreshData = useCallback(async () => {
+  const refreshData = useCallback(async (overrideBatchId?: number | null) => {
     try {
-      const health = await api.checkHealth();
+      await api.checkHealth();
       setBackendConnected(true);
+
+      // Load Batches first
+      let effectiveBatchId = overrideBatchId !== undefined ? overrideBatchId : selectedBatchId;
+      try {
+        const remoteBatches = await api.getBatches();
+        if (Array.isArray(remoteBatches)) {
+          setBatches(remoteBatches);
+          if (remoteBatches.length > 0) {
+            const exists = effectiveBatchId != null && remoteBatches.some((b) => b.batch_id === effectiveBatchId);
+            if (!exists) {
+              effectiveBatchId = remoteBatches[0].batch_id;
+              setSelectedBatchId(effectiveBatchId);
+            }
+          }
+        }
+      } catch (batchErr) {
+        console.warn('Could not load batches:', batchErr);
+      }
 
       // Load Students
       const remoteStudents = await api.getStudents();
@@ -203,18 +245,28 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         })));
       }
 
-      // Load Active Session and Attendance Records
-      const activeData = await api.getActiveSession();
+      // Load Active Session and Attendance Records for the selected batch
+      const activeData = await api.getActiveSession(effectiveBatchId, selectedSubjectCode);
       if (activeData && activeData.session) {
         setCurrentSession((prev) => ({
           ...prev,
           id: activeData.session.id,
+          batchId: activeData.session.batchId ?? effectiveBatchId,
+          batchCode: activeData.session.batchCode || activeData.session.classId,
+          batchName: activeData.session.batchName || activeData.session.className,
+          classId: activeData.session.batchCode || activeData.session.classId,
+          className: activeData.session.batchName || activeData.session.className,
+          section: activeData.session.section,
           status: activeData.session.status,
           date: activeData.session.date,
           totalStudents: activeData.totalStudents,
           presentCount: activeData.presentCount,
           absentCount: activeData.absentCount,
         }));
+        if (activeData.session.batchCode) {
+          setSelectedClassId(activeData.session.batchCode);
+          setSelectedSection(activeData.session.batchCode);
+        }
         setSessionStatus(activeData.session.status);
         setAttendanceRecords(Array.isArray(activeData.records) ? activeData.records : []);
       }
@@ -225,8 +277,8 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         setAuditLogs(remoteLogs);
       }
 
-      // Load Recent / Posted Sessions
-      const posted = await api.getPostedSessions();
+      // Load Recent / Posted Sessions (scoped to selected batch)
+      const posted = await api.getPostedSessions(effectiveBatchId);
       if (Array.isArray(posted)) {
         setRecentSessions(posted);
       }
@@ -234,7 +286,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       console.warn('Backend sync failed, running in local/offline mode:', err);
       setBackendConnected(false);
     }
-  }, []);
+  }, [selectedBatchId, selectedSubjectCode, setSelectedBatchId]);
 
   // Check health and initialize on mount
   useEffect(() => {
@@ -254,10 +306,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const userRole: 'ADMIN' | 'TEACHER' = res.user?.role === 'ADMIN' ? 'ADMIN' : 'TEACHER';
 
         const authUser: AuthUser = {
-          userId: res.user?.user_id || res.user?.id || 1,
+          userId: res.user?.user_id || 1,
           username: res.user?.username || cleanInput,
           role: userRole,
-          teacherId: res.user?.teacher_id || (res.teacher ? res.teacher.id : undefined),
+          teacherId: res.user?.teacher_id ?? res.teacher?.teacher_id,
           name: res.teacher?.name || (userRole === 'ADMIN' ? (res.user?.username === 'saurabh2875' ? 'Saurabh (Admin)' : 'System Administrator') : res.user?.username?.toUpperCase()),
           email: res.teacher?.email || `${res.user?.username || 'user'}@college.edu`,
           employeeId: res.teacher?.employeeId || (userRole === 'ADMIN' ? 'ADM-001' : `EMP-${res.user?.user_id || '001'}`),
@@ -468,10 +520,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     addToast('info', 'Logged out successfully', 'Session terminated.');
   };
 
-  // Synchronize counts
+  // Synchronize counts (scoped to current batch roster)
   const presentRecords = attendanceRecords.filter((r) => r.status === 'present');
   const absentRecords = attendanceRecords.filter((r) => r.status === 'absent');
-  const totalStudentsCount = students.length;
+  const totalStudentsCount = attendanceRecords.length > 0 ? attendanceRecords.length : (currentSession.totalStudents || students.length);
   const presentCount = presentRecords.length;
   const absentCount = absentRecords.length;
   const attendancePercentage = totalStudentsCount > 0 
@@ -488,19 +540,24 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       startTime: nowTime
     }));
 
-    // Trigger backend session start
-    api.startActiveSession().then(refreshData).catch(console.warn);
+    // Trigger backend session start for selected batch
+    api.startActiveSession({
+      batch_id: selectedBatchId,
+      session_id: /^\d+$/.test(currentSession.id) ? parseInt(currentSession.id, 10) : undefined,
+      subject_code: selectedSubjectCode,
+    }).then(() => refreshData(selectedBatchId)).catch(console.warn);
 
+    const batchLabel = selectedBatch?.batch_name || selectedClassId;
     const logEntry: AuditLogEntry = {
       id: `AUD-${Date.now()}`,
       timestamp: nowTime,
       action: 'SESSION_START',
       teacherId: currentTeacher?.id,
       teacherName: currentTeacher?.name,
-      details: `Faculty ${currentTeacher?.name} started YOLO attendance scanner for ${selectedSubjectCode} (${selectedClassId}).`
+      details: `Faculty ${currentTeacher?.name} started YOLO attendance scanner for ${selectedSubjectCode} (${batchLabel}).`
     };
     setAuditLogs((prev) => [logEntry, ...prev]);
-    addToast('success', 'Attendance Session Active', 'YOLO face recognition stream initialized.');
+    addToast('success', 'Attendance Session Active', `YOLO face recognition stream initialized for ${batchLabel}.`);
   };
 
   const endSession = () => {
@@ -513,7 +570,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }));
 
     // Trigger backend session pause
-    api.pauseActiveSession().then(refreshData).catch(console.warn);
+    api.pauseActiveSession({
+      batch_id: selectedBatchId,
+      session_id: /^\d+$/.test(currentSession.id) ? parseInt(currentSession.id, 10) : undefined,
+    }).then(() => refreshData(selectedBatchId)).catch(console.warn);
 
     const logEntry: AuditLogEntry = {
       id: `AUD-${Date.now()}`,
@@ -537,7 +597,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }));
 
     // Trigger backend finalize
-    api.finalizeActiveSession().then(refreshData).catch(console.warn);
+    api.finalizeActiveSession({
+      batch_id: selectedBatchId,
+      session_id: /^\d+$/.test(currentSession.id) ? parseInt(currentSession.id, 10) : undefined,
+    }).then(() => refreshData(selectedBatchId)).catch(console.warn);
 
     const logEntry: AuditLogEntry = {
       id: `AUD-${Date.now()}`,
@@ -545,7 +608,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       action: 'SESSION_FINALIZED',
       teacherId: currentTeacher?.id,
       teacherName: currentTeacher?.name,
-      details: `Session finalized & locked for University Portal by ${currentTeacher?.name}. Records sealed in MySQL.`
+      details: `Session finalized & locked for ${selectedBatch?.batch_name || selectedClassId} by ${currentTeacher?.name}. Records sealed in MySQL.`
     };
     setAuditLogs((prev) => [logEntry, ...prev]);
     addToast('success', 'Session Finalized & Sealed', 'Attendance records have been locked and submitted to MySQL.');
@@ -556,10 +619,15 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const nowTime = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const teacherName = currentTeacher ? currentTeacher.name : 'Authorized Teacher';
     const teacherId = currentTeacher ? currentTeacher.id : 'TCH-0000';
+    const batchLabel = selectedBatch?.batch_name || selectedClassId;
 
     try {
-      // 1. Submit and reset on FastAPI backend
-      const res = await api.submitAndResetSession();
+      // 1. Submit and reset on FastAPI backend for the selected batch
+      const res = await api.submitAndResetSession({
+        batch_id: selectedBatchId,
+        session_id: /^\d+$/.test(currentSession.id) ? parseInt(currentSession.id, 10) : undefined,
+        subject_code: selectedSubjectCode,
+      });
 
       // 2. Archive completed session to permanent historical log
       const completedSession: AttendanceSession = {
@@ -570,13 +638,16 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       HISTORICAL_SESSIONS.unshift(completedSession);
 
       // 3. Reset React state for another attendance session
-      const nextSessionId = res?.new_session_id ? `SES-${String(res.new_session_id).padStart(3, '0')}` : `SES-${Date.now().toString().slice(-3)}`;
+      const nextSessionId = res?.new_session_id ? String(res.new_session_id) : `SES-${Date.now().toString().slice(-3)}`;
 
       setCurrentSession({
         id: nextSessionId,
-        classId: selectedClassId,
-        className: 'III SU-1',
-        section: selectedSection,
+        batchId: selectedBatchId,
+        batchCode: selectedBatch?.batch_code || selectedClassId,
+        batchName: batchLabel,
+        classId: selectedBatch?.batch_code || selectedClassId,
+        className: batchLabel,
+        section: selectedBatch?.batch_code || selectedSection,
         subjectCode: selectedSubjectCode,
         subjectName: currentSession.subjectName,
         date: selectedDate,
@@ -585,9 +656,9 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         teacherId,
         teacherName,
         status: 'scheduled',
-        totalStudents: students.length,
+        totalStudents: totalStudentsCount,
         presentCount: 0,
-        absentCount: students.length,
+        absentCount: totalStudentsCount,
       });
 
       setSessionStatus('scheduled');
@@ -599,31 +670,23 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         action: 'SESSION_FINALIZED',
         teacherId,
         teacherName,
-        details: `Attendance session ${completedSession.id} submitted & sealed by ${teacherName}. System reset and initialized for Session ${nextSessionId}.`
+        details: `Attendance session ${completedSession.id} (${batchLabel}) submitted & sealed by ${teacherName}. Ready for next session.`
       };
       setAuditLogs((prev) => [logEntry, ...prev]);
 
       addToast(
         'success',
-        '✓ Attendance Submitted & Saved',
-        `Current session records permanently sealed in MySQL. Ready for next attendance session.`
+        'Attendance Posted & Saved',
+        `Records for ${batchLabel} permanently sealed in MySQL. Ready for next attendance session.`
       );
 
       // Re-sync with backend to load clean session
-      setTimeout(refreshData, 300);
+      setTimeout(() => refreshData(selectedBatchId), 300);
     } catch (err: any) {
       console.warn('Backend submit-and-reset failed, executing local fallback:', err);
-      // Local fallback reset
       setSessionStatus('scheduled');
       setAttendanceRecords([]);
-      setCurrentSession((prev) => ({
-        ...prev,
-        id: `SES-${Date.now().toString().slice(-3)}`,
-        status: 'scheduled',
-        presentCount: 0,
-        absentCount: students.length
-      }));
-      addToast('success', 'Attendance Submitted', 'System reset for next attendance session.');
+      addToast('error', 'Submit Failed', err.message || 'Could not post attendance to backend.');
     }
   };
 
@@ -962,6 +1025,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         login,
         registerTeacher,
         logout,
+        batches,
+        selectedBatchId,
+        setSelectedBatchId,
+        selectedBatch,
         selectedClassId,
         setSelectedClassId,
         selectedSection,

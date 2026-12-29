@@ -28,6 +28,22 @@ export interface Teacher {
   office: string;
 }
 
+export interface Batch {
+  batch_id: number;
+  batch_code: string;
+  batch_name: string;
+  description?: string;
+  is_active: boolean;
+  student_count: number;
+  created_at?: string;
+}
+
+export interface StudentBatchRef {
+  batch_id: number;
+  batch_code: string;
+  batch_name: string;
+}
+
 export interface Student {
   id: string;
   rollNumber: string;
@@ -36,7 +52,13 @@ export interface Student {
   classId: string;
   className: string;
   section: string;
+  department?: string;
+  isActive?: boolean;
+  batches?: StudentBatchRef[];
+  batchIds?: number[];
+  batchCodes?: string[];
   avatarUrl: string;
+  photoUrl?: string;
   phone: string;
   guardianName: string;
   guardianPhone: string;
@@ -72,6 +94,9 @@ export interface AttendanceRecord {
 
 export interface AttendanceSession {
   id: string;
+  batchId?: number | null;
+  batchCode?: string;
+  batchName?: string;
   classId: string;
   className: string;
   section: string;

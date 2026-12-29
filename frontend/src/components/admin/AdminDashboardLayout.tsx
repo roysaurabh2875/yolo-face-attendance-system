@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useAttendance } from '../../context/AttendanceContext';
 import { api } from '../../services/api';
-import { Student } from '../../types/attendance';
+import { Student, Batch } from '../../types/attendance';
+import { AdminBatchesSection } from './AdminBatchesSection';
 import { 
   ShieldCheck, 
+  Layers,
   Users, 
   UserCheck, 
   UserX, 
@@ -53,25 +55,26 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
 
   // Active module tab
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'students' | 'faculty' | 'academic' | 'timetable' | 'sessions' | 'reports' | 'security'
+    'overview' | 'students' | 'batches' | 'faculty' | 'academic' | 'timetable' | 'sessions' | 'reports' | 'security'
   >('overview');
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   // Stats
   const [stats, setStats] = useState<any>({
-    total_students: 110,
-    total_active_students: 110,
-    total_teachers: 1,
-    total_classes: 1,
-    total_subjects: 3,
-    total_classrooms: 1,
+    total_students: 0,
+    total_active_students: 0,
+    total_teachers: 0,
+    total_classes: 0,
+    total_subjects: 0,
+    total_classrooms: 0,
     total_sessions: 0,
     finalized_sessions: 0,
     overall_attendance_rate: 0.0
   });
 
   // Data states
+  const [batchesList, setBatchesList] = useState<Batch[]>([]);
   const [allSessions, setAllSessions] = useState<any[]>([]);
   const [authEvents, setAuthEvents] = useState<any[]>([]);
   const [classesList, setClassesList] = useState<any[]>([]);
@@ -83,6 +86,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
 
   // Student search & filter
   const [studentSearch, setStudentSearch] = useState('');
+  const [showAllStudents, setShowAllStudents] = useState(false);
   const [selectedStudentForFace, setSelectedStudentForFace] = useState<Student | null>(null);
 
   // Modals state
@@ -325,7 +329,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
   const loadAdminData = async () => {
     setIsLoading(true);
     try {
-      const [statsRes, sessRes, eventsRes, classesRes, roomsRes, teachersRes, accountsRes, ttRes] = await Promise.all([
+      const [statsRes, sessRes, eventsRes, classesRes, roomsRes, teachersRes, accountsRes, ttRes, batchesRes] = await Promise.all([
         api.getAdminOverviewStats().catch(() => null),
         api.getAdminSessions().catch(() => []),
         api.getAuthEvents().catch(() => []),
@@ -333,7 +337,8 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
         api.getAdminClassrooms().catch(() => ({ classrooms: [] })),
         api.getAdminTeachers().catch(() => ({ teachers: [] })),
         api.getAdminAccounts().catch(() => []),
-        api.getAdminTimetable().catch(() => ({ timetable: [] }))
+        api.getAdminTimetable().catch(() => ({ timetable: [] })),
+        api.getAdminBatches().catch(() => api.getBatches(true).catch(() => []))
       ]);
 
       if (statsRes) setStats(statsRes);
@@ -344,6 +349,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
       if (teachersRes?.teachers) setTeachersList(teachersRes.teachers);
       if (Array.isArray(accountsRes)) setAccountsList(accountsRes);
       if (ttRes?.timetable) setTimetableList(ttRes.timetable);
+      if (Array.isArray(batchesRes)) setBatchesList(batchesRes);
     } catch (e) {
       console.warn('Error loading admin data:', e);
     } finally {
@@ -359,12 +365,12 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
   const filteredStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
     if (!q) return students;
-    return students.filter(
-      (s) =>
-        s.rollNumber.toLowerCase().includes(q) ||
-        s.name.toLowerCase().includes(q) ||
-        s.section.toLowerCase().includes(q)
-    );
+    return students.filter((s) => (
+      s.rollNumber.toLowerCase().includes(q) ||
+      s.name.toLowerCase().includes(q) ||
+      (s.section || '').toLowerCase().includes(q) ||
+      (s.department || '').toLowerCase().includes(q)
+    ));
   }, [students, studentSearch]);
 
   // Handle register student with optional live photo or uploaded image
@@ -848,6 +854,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
   const sidebarNavItems = [
     { id: 'overview', label: 'Institutional Overview', icon: SlidersHorizontal, badge: null },
     { id: 'students', label: 'Students & Biometrics', icon: Users, badge: `${students.length}` },
+    { id: 'batches', label: 'Batches Management', icon: Layers, badge: `${batchesList.length}` },
     { id: 'faculty', label: 'Faculty & Logins', icon: GraduationCap, badge: `${teachersList.length}` },
     { id: 'academic', label: 'Classes & Rooms', icon: School, badge: `${classesList.length}` },
     { id: 'timetable', label: 'Timetables & Schedule', icon: Calendar, badge: `${timetableList.length}` },
@@ -1177,19 +1184,19 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                     Student Directory & Biometric Vectors ({filteredStudents.length} of {students.length})
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Class III SU-1 enrolled students with 512-dimensional facial recognition vectors
+                    Enrolled students with 512-dimensional ArcFace facial recognition vectors and batch assignments
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
-                      placeholder="Search Roll No or Name..."
+                      placeholder="Search Roll No, Name, Branch..."
                       value={studentSearch}
                       onChange={(e) => setStudentSearch(e.target.value)}
-                      className="pl-9 pr-3 py-2 bg-slate-900/80 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500 w-48 sm:w-64"
+                      className="pl-9 pr-3 py-2 bg-slate-900/80 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500 w-48 sm:w-56"
                     />
                   </div>
                   <button
@@ -1214,7 +1221,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                       <tr>
                         <th className="py-3 px-4">Roll Number</th>
                         <th className="py-3 px-4">Student Name</th>
-                        <th className="py-3 px-4">Class & Section</th>
+                        <th className="py-3 px-4">Branch & Sec</th>
                         <th className="py-3 px-4">Biometrics</th>
                         <th className="py-3 px-4">Attendance Rate</th>
                         <th className="py-3 px-4">Status</th>
@@ -1222,7 +1229,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800 font-mono">
-                      {filteredStudents.map((st) => (
+                      {(showAllStudents ? filteredStudents : filteredStudents.slice(0, 200)).map((st) => (
                         <tr key={st.id} className="hover:bg-slate-800/60 transition-colors">
                           <td className="py-2.5 px-4 font-bold text-amber-300">{st.rollNumber}</td>
                           <td className="py-2.5 px-4 font-sans text-white font-medium">
@@ -1230,6 +1237,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                               <img
                                 src={st.avatarUrl || `/student-photos/${st.id}.jpg`}
                                 alt={st.name}
+                                loading="lazy"
                                 referrerPolicy="no-referrer"
                                 onError={(e) => {
                                   const target = e.currentTarget;
@@ -1246,12 +1254,21 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                               <span>{st.name}</span>
                             </div>
                           </td>
-                          <td className="py-2.5 px-4 text-slate-300">III SU-1 ({st.section})</td>
+                          <td className="py-2.5 px-4 text-slate-300 font-sans">
+                            {st.department || 'CSE'} <span className="font-mono text-slate-400">({st.section || '—'})</span>
+                          </td>
                           <td className="py-2.5 px-4">
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                              <CheckCircle2 className="w-3 h-3" />
-                              Enrolled
-                            </span>
+                            {st.faceRegistered ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                <CheckCircle2 className="w-3 h-3" />
+                                Enrolled
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                <AlertCircle className="w-3 h-3" />
+                                Pending
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 text-slate-300">
                             {st.overallAttendancePercentage ? `${st.overallAttendancePercentage}%` : '0.0%'}
@@ -1259,10 +1276,22 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                           <td className="py-2.5 px-4">
                             <button
                               onClick={() => handleToggleStudent(st.id)}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition-colors cursor-pointer"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold transition-colors cursor-pointer ${
+                                st.isActive === false
+                                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                  : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25'
+                              }`}
                               title="Click to toggle active status"
                             >
-                              <UserCheck className="w-3 h-3 text-emerald-400" /> Active
+                              {st.isActive === false ? (
+                                <>
+                                  <UserX className="w-3 h-3 text-rose-400" /> Inactive
+                                </>
+                              ) : (
+                                <>
+                                  <UserCheck className="w-3 h-3 text-emerald-400" /> Active
+                                </>
+                              )}
                             </button>
                           </td>
                           <td className="py-2.5 px-4 text-right whitespace-nowrap">
@@ -1288,8 +1317,8 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                                   id: st.id,
                                   roll_number: st.rollNumber,
                                   name: st.name,
-                                  department: st.classId || 'CSE',
-                                  section: st.section || 'SU-1',
+                                  department: st.department || 'CSE',
+                                  section: st.section || '',
                                   email: st.email || '',
                                   phone: st.phone || '',
                                   guardian_name: st.guardianName || '',
@@ -1318,8 +1347,31 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                     </tbody>
                   </table>
                 </div>
+                {!showAllStudents && filteredStudents.length > 200 && (
+                  <div className="p-3 bg-slate-900/80 border-t border-slate-700 flex items-center justify-between text-xs text-slate-300">
+                    <span>Showing 200 of {filteredStudents.length} students.</span>
+                    <button
+                      onClick={() => setShowAllStudents(true)}
+                      className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer"
+                    >
+                      Show All {filteredStudents.length}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
+          )}
+
+          {/* 2B. BATCHES MANAGEMENT SUITE */}
+          {activeTab === 'batches' && (
+            <AdminBatchesSection
+              batches={batchesList}
+              students={students}
+              onRefresh={async () => {
+                await Promise.all([refreshData(), loadAdminData()]);
+              }}
+              addToast={addToast}
+            />
           )}
 
           {/* 3. FACULTY & USER ACCOUNTS SUITE */}

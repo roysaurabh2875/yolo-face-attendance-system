@@ -47,11 +47,12 @@ interface PostedSessionRecord {
 }
 
 export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOpenDetails }) => {
-  const { students, currentTeacher, addToast } = useAttendance();
+  const { students, batches, selectedBatchId, setSelectedBatchId, currentTeacher, addToast } = useAttendance();
 
   const [postedSessions, setPostedSessions] = useState<PostedSessionRecord[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [selectedSubject, setSelectedSubject] = useState<string>('ALL');
+  const [batchFilter, setBatchFilter] = useState<string>('ALL');
   const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'week'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
@@ -61,61 +62,24 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
   const [loadingSessionRecords, setLoadingSessionRecords] = useState<{ [key: number]: boolean }>({});
 
   // Load posted sessions from backend
-  const loadPostedSessions = async () => {
+  const loadPostedSessions = async (filterBatchId?: string) => {
     setIsLoading(true);
+    const activeBatchFilter = filterBatchId !== undefined ? filterBatchId : batchFilter;
+    const bId = activeBatchFilter !== 'ALL' && /^\d+$/.test(activeBatchFilter) ? parseInt(activeBatchFilter, 10) : null;
     try {
-      const data = await api.getPostedSessions();
-      if (Array.isArray(data) && data.length > 0) {
-        setPostedSessions(data);
-      } else {
-        // Fallback to HISTORICAL_SESSIONS if backend returns empty
-        const fallback = HISTORICAL_SESSIONS.map((s, idx) => ({
-          id: s.id,
-          session_id: parseInt(s.id.replace(/\D/g, '')) || (idx + 1),
-          subject_code: s.subjectCode,
-          subject_name: s.subjectName,
-          class_name: s.className,
-          section: s.section || 'SU-1',
-          date: s.date,
-          time_slot: s.timeSlot,
-          teacher_name: s.teacherName,
-          total_students: s.totalStudents,
-          present_count: s.presentCount,
-          absent_count: s.absentCount,
-          attendance_rate: parseFloat(((s.presentCount / s.totalStudents) * 100).toFixed(1)),
-          finalized_at: s.finalizedAt || 'Finalized',
-          status: 'FINALIZED'
-        }));
-        setPostedSessions(fallback);
-      }
+      const data = await api.getPostedSessions(bId);
+      setPostedSessions(Array.isArray(data) ? data : []);
     } catch (err) {
-      console.warn('Could not load posted sessions from API, using local history:', err);
-      const fallback = HISTORICAL_SESSIONS.map((s, idx) => ({
-        id: s.id,
-        session_id: parseInt(s.id.replace(/\D/g, '')) || (idx + 1),
-        subject_code: s.subjectCode,
-        subject_name: s.subjectName,
-        class_name: s.className,
-        section: s.section || 'SU-1',
-        date: s.date,
-        time_slot: s.timeSlot,
-        teacher_name: s.teacherName,
-        total_students: s.totalStudents,
-        present_count: s.presentCount,
-        absent_count: s.absentCount,
-        attendance_rate: parseFloat(((s.presentCount / s.totalStudents) * 100).toFixed(1)),
-        finalized_at: s.finalizedAt || 'Finalized',
-        status: 'FINALIZED'
-      }));
-      setPostedSessions(fallback);
+      console.warn('Could not load posted sessions from API:', err);
+      setPostedSessions([]);
     } finally {
       setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    loadPostedSessions();
-  }, []);
+    loadPostedSessions(batchFilter);
+  }, [batchFilter]);
 
   // Filtered posted sessions
   const filteredSessions = useMemo(() => {
@@ -252,8 +216,8 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
       `"${r.roll_number}"`,
       `"${r.student_name}"`,
       `"${r.student_id}"`,
-      `"III SU-1"`,
-      `"SU-1"`,
+      `"${session.class_name || 'Batch'}"`,
+      `"${session.section || ''}"`,
       `"${session.subject_code}"`,
       `"${session.subject_name}"`,
       `"${session.date}"`,
@@ -278,8 +242,11 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
 
     try {
       // 1. Authoritative Backend Generation: Direct MySQL query
-      const csvContent = await api.getMasterAttendanceCsv();
-      downloadCsvBlob(csvContent, `Master_Semester_Attendance_Register_III_SU1_${new Date().toISOString().split('T')[0]}.csv`);
+      const bId = batchFilter !== 'ALL' && /^\d+$/.test(batchFilter) ? parseInt(batchFilter, 10) : null;
+      const csvContent = await api.getMasterAttendanceCsv(bId);
+      const chosenBatch = batches.find((b) => b.batch_id === bId);
+      const tag = chosenBatch ? chosenBatch.batch_code : 'ALL_BATCHES';
+      downloadCsvBlob(csvContent, `Master_Attendance_Register_${tag}_${new Date().toISOString().split('T')[0]}.csv`);
       return;
     } catch (err: any) {
       console.warn('Backend master CSV fetch failed, falling back to client-side compilation:', err);
@@ -406,7 +373,7 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
             <span className="text-xs text-slate-500 font-medium">Recorded in MySQL</span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex justify-between">
-            <span>Class: III SU-1</span>
+            <span>{batches.length} Batches Active</span>
             <span className="font-semibold text-emerald-700">Sealed Registers</span>
           </div>
         </div>
@@ -435,7 +402,7 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
             <span className="text-3xl font-extrabold text-slate-900 font-mono">
               {students.length}
             </span>
-            <span className="text-xs text-slate-500 font-medium">III SU-1 Roster</span>
+            <span className="text-xs text-slate-500 font-medium">Total Enrolled</span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex justify-between">
             <span>Biometric Enrolled</span>
@@ -475,6 +442,23 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 font-mono"
             />
+          </div>
+
+          {/* Batch Filter */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-500 font-medium whitespace-nowrap">Batch:</span>
+            <select
+              value={batchFilter}
+              onChange={(e) => setBatchFilter(e.target.value)}
+              className="text-xs py-2 px-3 bg-blue-50 border border-blue-200 rounded-lg font-semibold text-blue-950"
+            >
+              <option value="ALL">All Batches</option>
+              {batches.map((b) => (
+                <option key={b.batch_id} value={String(b.batch_id)}>
+                  {b.batch_name} ({b.batch_code})
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* Subject Filter */}

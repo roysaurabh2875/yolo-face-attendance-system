@@ -27,8 +27,8 @@ import {
 } from 'lucide-react';
 
 interface YoloScannerViewProps {
-  onOpenDetails: (studentId: string) => void;
-  onOpenCorrectionModal: (student: Student, action: 'mark_present' | 'mark_absent') => void;
+  onOpenDetails?: (studentId: string) => void;
+  onOpenCorrectionModal?: (student: Student, action: 'mark_present' | 'mark_absent') => void;
 }
 
 export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
@@ -45,7 +45,13 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
     students,
     presentRecords,
     absentRecords,
+    batches,
+    selectedBatchId,
+    setSelectedBatchId,
+    selectedBatch,
     selectedClassId,
+    setSelectedClassId,
+    setSelectedSection,
     selectedSubjectCode,
     selectedDate,
     refreshData,
@@ -152,7 +158,8 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
     roll_number?: string;
     label: string;
     confidence: string;
-    attendance_state?: 'marked_now' | 'already_marked';
+    attendance_state?: 'marked_now' | 'already_marked' | 'wrong_batch';
+    message?: string;
     x: number;
     y: number;
     w: number;
@@ -160,12 +167,13 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
     status: 'recognized' | 'low_confidence' | 'unrecognized';
   }>>([]);
 
-  // Live on-screen attendance feedback alert (Marked vs Already Marked)
+  // Live on-screen attendance feedback alert (Marked vs Already Marked vs Wrong Batch)
   const [recognitionAlert, setRecognitionAlert] = useState<{
-    type: 'marked_now' | 'already_marked';
+    type: 'marked_now' | 'already_marked' | 'wrong_batch';
     name: string;
     rollNumber: string;
     timestamp: string;
+    message?: string;
   } | null>(null);
 
   // Auto-dismiss the on-screen alert banner after 4.5 seconds
@@ -322,6 +330,24 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
           const result = await api.detectFrame(dataUrl, currentSession.id);
           if (result && Array.isArray(result.detections) && result.detections.length > 0) {
             const mapped = result.detections.map((d: any) => {
+              // Handle wrong-batch detection cleanly
+              if (d.attendance_state === 'wrong_batch') {
+                return {
+                  id: d.id,
+                  student_id: d.student_id,
+                  name: d.name,
+                  roll_number: d.roll_number,
+                  label: d.label,
+                  confidence: d.confidence,
+                  attendance_state: 'wrong_batch' as const,
+                  message: d.message,
+                  x: d.x,
+                  y: d.y,
+                  w: d.w,
+                  h: d.h,
+                  status: 'low_confidence' as const
+                };
+              }
               // Check if locally recorded in presentRecords or reported as already_marked from backend
               const isLocallyPresent = presentRecords.some(
                 (r) => r.studentId === d.student_id || (d.roll_number && r.rollNumber === d.roll_number)
@@ -339,6 +365,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                 label: d.label,
                 confidence: d.confidence,
                 attendance_state: state,
+                message: d.message,
                 x: d.x,
                 y: d.y,
                 w: d.w,
@@ -349,7 +376,8 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
 
             setActiveDetections(mapped);
 
-            // Trigger immediate on-screen marked / already marked alert
+            // Trigger immediate on-screen alert
+            const wrongBatch = mapped.find((d: any) => d.attendance_state === 'wrong_batch' && d.name);
             const recognized = mapped.find((d: any) => d.status === 'recognized' && d.name);
             if (recognized) {
               setRecognitionAlert({
@@ -360,8 +388,16 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
               });
 
               if (recognized.attendance_state === 'marked_now') {
-                refreshData();
+                refreshData(selectedBatchId);
               }
+            } else if (wrongBatch) {
+              setRecognitionAlert({
+                type: 'wrong_batch',
+                name: wrongBatch.name || wrongBatch.label,
+                rollNumber: wrongBatch.roll_number || '',
+                message: wrongBatch.message || `Not in selected batch`,
+                timestamp: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+              });
             }
           }
         }
@@ -378,7 +414,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
   const handleIdentifyUnrecognized = () => {
     if (absentRecords.length > 0) {
       const student = students.find((s) => s.id === absentRecords[0].studentId);
-      if (student) {
+      if (student && onOpenCorrectionModal) {
         onOpenCorrectionModal(student, 'mark_present');
         setUnrecognizedFaces((prev) => prev.slice(1));
       }
@@ -399,14 +435,35 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                 YOLOv8 Attendance Camera Stream & Session Controller
               </h1>
               <p className="text-xs text-slate-500 mt-0.5">
-                AI computer vision attendance scanner for {selectedClassId} · {selectedSubjectCode}
+                AI computer vision attendance scanner for {selectedBatch ? `${selectedBatch.batch_name} (${selectedBatch.student_count} students)` : selectedClassId} · {selectedSubjectCode}
               </p>
             </div>
           </div>
         </div>
 
-        {/* Session Status & Actions */}
+        {/* Session Batch Selector & Actions */}
         <div className="flex flex-wrap items-center gap-2.5">
+          <select
+            value={selectedBatchId ?? ''}
+            onChange={(e) => {
+              const val = e.target.value ? parseInt(e.target.value, 10) : null;
+              setSelectedBatchId(val);
+              const chosen = batches.find((b) => b.batch_id === val);
+              if (chosen) {
+                setSelectedClassId(chosen.batch_code);
+                setSelectedSection(chosen.batch_code);
+              }
+              refreshData(val);
+            }}
+            className="px-3 py-2 text-xs font-bold bg-blue-50 border border-blue-200 text-blue-950 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+            title="Choose the batch for this attendance session"
+          >
+            {batches.map((b) => (
+              <option key={b.batch_id} value={b.batch_id}>
+                {b.batch_name} ({b.student_count})
+              </option>
+            ))}
+          </select>
           {sessionStatus === 'scheduled' && (
             <button
               onClick={startSession}
@@ -543,18 +600,24 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
               </div>
             )}
 
-            {/* Live On-Screen Attendance Feedback Banner (Marked vs Already Marked) */}
+            {/* Live On-Screen Attendance Feedback Banner (Marked vs Already Marked vs Wrong Batch) */}
             {recognitionAlert && (
               <div
                 className={`absolute top-4 inset-x-4 mx-auto max-w-md p-4 rounded-xl shadow-2xl border-2 flex items-center gap-3.5 z-40 transition-all duration-300 ${
                   recognitionAlert.type === 'marked_now'
                     ? 'bg-emerald-600/95 text-white border-emerald-300 shadow-emerald-950/40'
+                    : recognitionAlert.type === 'wrong_batch'
+                    ? 'bg-rose-600/95 text-white border-rose-300 shadow-rose-950/40'
                     : 'bg-amber-600/95 text-white border-amber-300 shadow-amber-950/40'
                 }`}
               >
                 <div
                   className={`p-2.5 rounded-lg shrink-0 ${
-                    recognitionAlert.type === 'marked_now' ? 'bg-emerald-700' : 'bg-amber-700'
+                    recognitionAlert.type === 'marked_now'
+                      ? 'bg-emerald-700'
+                      : recognitionAlert.type === 'wrong_batch'
+                      ? 'bg-rose-700'
+                      : 'bg-amber-700'
                   }`}
                 >
                   {recognitionAlert.type === 'marked_now' ? (
@@ -569,10 +632,16 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                       className={`text-[10px] uppercase font-extrabold tracking-wider px-2 py-0.5 rounded shadow-xs ${
                         recognitionAlert.type === 'marked_now'
                           ? 'bg-emerald-800 text-emerald-100'
+                          : recognitionAlert.type === 'wrong_batch'
+                          ? 'bg-rose-800 text-rose-100'
                           : 'bg-amber-800 text-amber-100'
                       }`}
                     >
-                      {recognitionAlert.type === 'marked_now' ? '✓ ATTENDANCE MARKED' : '⚠️ ALREADY MARKED'}
+                      {recognitionAlert.type === 'marked_now'
+                        ? 'ATTENDANCE MARKED'
+                        : recognitionAlert.type === 'wrong_batch'
+                        ? (recognitionAlert.message || 'WRONG BATCH')
+                        : 'ALREADY MARKED'}
                     </span>
                     <span className="text-[11px] font-mono opacity-80">{recognitionAlert.timestamp}</span>
                   </div>
@@ -582,6 +651,8 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                   <p className="text-xs opacity-90 mt-0.5">
                     {recognitionAlert.type === 'marked_now'
                       ? 'Attendance successfully recorded in MySQL.'
+                      : recognitionAlert.type === 'wrong_batch'
+                      ? `This student is not enrolled in ${selectedBatch?.batch_name || 'the selected batch'}. Attendance was not marked.`
                       : 'Attendance already recorded for this student in this session.'}
                   </p>
                 </div>
@@ -601,8 +672,9 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
               <div className="absolute bottom-4 left-4 w-6 h-6 border-b-2 border-l-2 border-blue-400" />
               <div className="absolute bottom-4 right-4 w-6 h-6 border-b-2 border-r-2 border-blue-400" />
 
-              {/* Target Bounding Boxes with Marked / Already Marked labels */}
+              {/* Target Bounding Boxes with Marked / Already Marked / Wrong Batch labels */}
               {sessionStatus === 'in_progress' && activeDetections.map((det) => {
+                const isWrong = det.attendance_state === 'wrong_batch';
                 const isAlready = det.attendance_state === 'already_marked';
                 const isMarked = det.attendance_state === 'marked_now';
 
@@ -610,7 +682,9 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                   <div
                     key={det.id}
                     className={`absolute border-2 rounded-sm transition-all duration-300 ${
-                      isAlready
+                      isWrong
+                        ? 'border-rose-400 bg-rose-500/15'
+                        : isAlready
                         ? 'border-amber-400 bg-amber-500/15'
                         : isMarked
                         ? 'border-emerald-400 bg-emerald-500/15 animate-pulse'
@@ -625,14 +699,21 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                   >
                     <div
                       className={`absolute -top-7 left-0 text-white text-[11px] font-mono font-bold px-2 py-0.5 rounded shadow-md whitespace-nowrap flex items-center gap-1.5 border ${
-                        isAlready
+                        isWrong
+                          ? 'bg-rose-600 border-rose-300'
+                          : isAlready
                           ? 'bg-amber-600 border-amber-300'
                           : isMarked
                           ? 'bg-emerald-600 border-emerald-300'
                           : 'bg-slate-800 border-slate-600'
                       }`}
                     >
-                      {isAlready ? (
+                      {isWrong ? (
+                        <>
+                          <AlertTriangle className="w-3.5 h-3.5 text-rose-100" />
+                          <span>{det.message || 'Wrong Batch'}: {det.name || det.label}</span>
+                        </>
+                      ) : isAlready ? (
                         <>
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-200" />
                           <span>Already Marked: {det.name || det.label}</span>
@@ -689,7 +770,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
               </span>
               <span>·</span>
               <span className="font-mono">
-                Rate: <span className="text-white font-bold">{((presentRecords.length / students.length) * 100).toFixed(1)}%</span>
+                Rate: <span className="text-white font-bold">{presentRecords.length + absentRecords.length > 0 ? ((presentRecords.length / (presentRecords.length + absentRecords.length)) * 100).toFixed(1) : '0.0'}%</span>
               </span>
             </div>
 

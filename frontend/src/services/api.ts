@@ -89,6 +89,9 @@ export interface LoginResponse {
 export interface SessionDataResponse {
   session: {
     id: string;
+    batchId?: number | null;
+    batchCode?: string;
+    batchName?: string;
     classId: string;
     className: string;
     section: string;
@@ -180,44 +183,90 @@ export const api = {
     }
   },
 
-  // 3. Students
-  async getStudents(): Promise<any[]> {
-    return request<any[]>('/api/students');
+  // 3. Students & Batches
+  async getStudents(batchId?: number | null): Promise<any[]> {
+    const qs = batchId != null ? `?batch_id=${encodeURIComponent(String(batchId))}` : '';
+    return request<any[]>(`/api/students${qs}`);
   },
 
-  // 4. Session Operations
-  async getActiveSession(): Promise<SessionDataResponse> {
-    return request<SessionDataResponse>('/api/sessions/active');
+  async getBatches(includeInactive = false): Promise<any[]> {
+    const qs = includeInactive ? '?include_inactive=true' : '';
+    return request<any[]>(`/api/batches${qs}`);
   },
 
-  async startActiveSession(): Promise<{ status: string; session_status: string; session_id: number }> {
-    return request('/api/sessions/start-active', { method: 'POST' });
+  async getBatchDetail(batchId: number): Promise<any> {
+    return request<any>(`/api/batches/${batchId}`);
   },
 
-  async pauseActiveSession(): Promise<{ status: string; session_status: string; session_id: number }> {
-    return request('/api/sessions/pause-active', { method: 'POST' });
+  // 4. Session Operations (Batch-Aware)
+  async getActiveSession(batchId?: number | null, subjectCode?: string): Promise<SessionDataResponse> {
+    const params = new URLSearchParams();
+    if (batchId != null) params.set('batch_id', String(batchId));
+    if (subjectCode) params.set('subject_code', subjectCode);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request<SessionDataResponse>(`/api/sessions/active${qs}`);
   },
 
-  async finalizeActiveSession(): Promise<{ status: string; session_status: string; session_id: number }> {
-    return request('/api/sessions/finalize-active', { method: 'POST' });
+  async startActiveSession(payload?: {
+    batch_id?: number | null;
+    session_id?: number;
+    subject_code?: string;
+  }): Promise<{ status: string; session_status: string; session_id: number; batch_id?: number | null }> {
+    return request('/api/sessions/start-active', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
   },
 
-  async submitAndResetSession(): Promise<{
+  async pauseActiveSession(payload?: {
+    batch_id?: number | null;
+    session_id?: number;
+  }): Promise<{ status: string; session_status: string; session_id: number; batch_id?: number | null }> {
+    return request('/api/sessions/pause-active', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async finalizeActiveSession(payload?: {
+    batch_id?: number | null;
+    session_id?: number;
+  }): Promise<{ status: string; session_status: string; session_id: number; batch_id?: number | null }> {
+    return request('/api/sessions/finalize-active', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async submitAndResetSession(payload?: {
+    batch_id?: number | null;
+    session_id?: number;
+    subject_code?: string;
+  }): Promise<{
     status: string;
     message: string;
     previous_session_id?: number;
     new_session_id: number;
     new_period: number;
+    batch_id?: number | null;
+    batch_code?: string;
   }> {
-    return request('/api/sessions/submit-and-reset', { method: 'POST' });
+    return request('/api/sessions/submit-and-reset', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
   },
 
-  async getPostedSessions(): Promise<any[]> {
-    return request<any[]>('/api/sessions/posted');
+  async getPostedSessions(batchId?: number | null): Promise<any[]> {
+    const qs = batchId != null ? `?batch_id=${encodeURIComponent(String(batchId))}` : '';
+    return request<any[]>(`/api/sessions/posted${qs}`);
   },
 
   async getPostedSessionRecords(sessionId: number | string): Promise<{
     session_id: number;
+    batch_id?: number | null;
+    batch_code?: string;
+    batch_name?: string;
     date: string;
     subject_name: string;
     subject_code: string;
@@ -227,11 +276,12 @@ export const api = {
     return request(`/api/sessions/posted/${sessionId}/records`);
   },
 
-  async getMasterAttendanceCsv(): Promise<string> {
+  async getMasterAttendanceCsv(batchId?: number | null): Promise<string> {
     const token = getAuthToken();
     const headers: Record<string, string> = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    const url = `${API_BASE_URL}/api/sessions/posted/master-csv`;
+    const qs = batchId != null ? `?batch_id=${encodeURIComponent(String(batchId))}` : '';
+    const url = `${API_BASE_URL}/api/sessions/posted/master-csv${qs}`;
     const res = await fetch(url, { headers });
     if (!res.ok) {
       let err = `Server error ${res.status}`;
@@ -294,7 +344,7 @@ export const api = {
     guardian_name?: string;
     guardian_phone?: string;
     class_id?: number;
-  }): Promise<{ success: boolean; message: string; student_id: string }> {
+  }): Promise<{ success: boolean; message: string; student_id: string; face_enrolled?: boolean }> {
     return request('/api/admin/students', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -492,5 +542,48 @@ export const api = {
 
   async getStudentHistory(studentId: string): Promise<any> {
     return request(`/api/students/${encodeURIComponent(studentId)}/history`);
+  },
+
+  // 9. Admin Batch Management
+  async getAdminBatches(): Promise<any[]> {
+    return request<any[]>('/api/admin/batches');
+  },
+
+  async getAdminBatchDetail(batchId: number): Promise<any> {
+    return request<any>(`/api/admin/batches/${batchId}`);
+  },
+
+  async createAdminBatch(data: {
+    batch_code: string;
+    batch_name: string;
+    description?: string;
+    student_ids: string[];
+  }): Promise<any> {
+    return request('/api/admin/batches', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async updateAdminBatch(
+    batchId: number,
+    data: {
+      batch_code?: string;
+      batch_name?: string;
+      description?: string;
+      is_active?: boolean;
+      student_ids?: string[];
+    }
+  ): Promise<any> {
+    return request(`/api/admin/batches/${batchId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async deleteAdminBatch(batchId: number): Promise<any> {
+    return request(`/api/admin/batches/${batchId}`, {
+      method: 'DELETE',
+    });
   },
 };
