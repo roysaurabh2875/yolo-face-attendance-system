@@ -104,49 +104,12 @@ export const PresentStudentsView: React.FC<PresentStudentsViewProps> = ({
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900 leading-tight">
-                Present Students Directory
+                Present Students
               </h1>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Verified attendance records recorded by YOLO scanner and authorized faculty
-              </p>
             </div>
           </div>
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <span className="text-[11px] text-slate-500 font-medium bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200">
-            Attendance sheets downloadable after posting
-          </span>
         </div>
       </div>
-
-      {/* Session Finalized Lock Callout */}
-      {sessionStatus === 'finalized' && (
-        <div className="p-4 bg-slate-900 text-white rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-md">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-slate-800 text-amber-400 rounded-lg">
-              <Lock className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="font-bold text-sm text-white">Attendance Finalized & Sealed</p>
-              <p className="text-xs text-slate-300 mt-0.5">
-                Records are sealed in MySQL. Only Administrator accounts have the authority to modify finalized attendance.
-              </p>
-            </div>
-          </div>
-          {currentTeacher?.role === 'ADMIN' ? (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-bold whitespace-nowrap">
-              <ShieldCheck className="w-4 h-4 text-amber-400" />
-              ADMIN OVERRIDE ENABLED
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 text-slate-400 rounded-lg text-xs font-semibold whitespace-nowrap">
-              <Lock className="w-3.5 h-3.5" />
-              FACULTY EDIT LOCKED
-            </span>
-          )}
-        </div>
-      )}
 
       {/* Filter and Search Bar */}
       <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
@@ -362,10 +325,12 @@ export const PresentStudentsView: React.FC<PresentStudentsViewProps> = ({
                         {isFaceScan ? (
                           <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-blue-50 text-blue-800 border border-blue-200/70">
                             <ScanFace className="w-3.5 h-3.5 text-blue-600" />
-                            <span>YOLO AI</span>
-                            <span className="font-mono text-blue-600">
-                              ({((rec.confidenceScore || 0.984) * 100).toFixed(1)}%)
-                            </span>
+                            <span>Face Match</span>
+                            {rec.confidenceScore != null && (
+                              <span className="font-mono text-blue-600">
+                                ({(rec.confidenceScore * 100).toFixed(1)}%)
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-amber-50 text-amber-900 border border-amber-200/70">

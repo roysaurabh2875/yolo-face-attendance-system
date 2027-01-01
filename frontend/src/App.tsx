@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { AttendanceProvider, useAttendance } from './context/AttendanceContext';
 import { Header } from './components/common/Header';
 import { Sidebar } from './components/common/Sidebar';
@@ -7,19 +7,41 @@ import { ConfirmationModal } from './components/common/ConfirmationModal';
 import { StudentDetailsModal } from './components/common/StudentDetailsModal';
 import { UnifiedLoginPage } from './components/auth/UnifiedLoginPage';
 import { AdminDashboardLayout } from './components/admin/AdminDashboardLayout';
+import { AdminScannerTestView } from './components/admin/AdminScannerTestView';
 import { DashboardOverview } from './components/dashboard/DashboardOverview';
 import { PresentStudentsView } from './components/attendance/PresentStudentsView';
 import { AbsentStudentsView } from './components/attendance/AbsentStudentsView';
 import { YoloScannerView } from './components/session/YoloScannerView';
+import { MarkAttendanceView } from './components/session/MarkAttendanceView';
 import { PostedAttendanceView } from './components/attendance/PostedAttendanceView';
+import { AllottedSubjectsView } from './components/settings/AllottedSubjectsView';
 import { TeacherSettingsView } from './components/settings/TeacherSettingsView';
 import { Student } from './types/attendance';
 import { ArrowLeft, Shield } from 'lucide-react';
 
 const FacultyLayout: React.FC = () => {
-  const { students } = useAttendance();
-  const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const { students, isSessionLocked, addToast } = useAttendance();
+  const [activeTab, setActiveTabState] = useState<string>('dashboard');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  // Enforce lock: if an attendance session is active, always stay on mark_attendance
+  useEffect(() => {
+    if (isSessionLocked && activeTab !== 'mark_attendance') {
+      setActiveTabState('mark_attendance');
+    }
+  }, [isSessionLocked, activeTab]);
+
+  const setActiveTab = (tab: string) => {
+    if (isSessionLocked && tab !== 'mark_attendance') {
+      addToast(
+        'warning',
+        'Session In Progress',
+        'Submit the current attendance session before navigating to another page.'
+      );
+      return;
+    }
+    setActiveTabState(tab);
+  };
 
   const [confirmationModalData, setConfirmationModalData] = useState<{
     isOpen: boolean;
@@ -49,54 +71,67 @@ const FacultyLayout: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col text-slate-900 font-sans">
-      <Header
+    <div className="min-h-screen bg-surface text-on-surface font-body flex flex-col lg:flex-row">
+      <Sidebar
         activeTab={activeTab}
-        onToggleMobileMenu={() => setMobileSidebarOpen(!mobileSidebarOpen)}
+        setActiveTab={setActiveTab}
+        isOpen={mobileSidebarOpen}
+        onClose={() => setMobileSidebarOpen(false)}
       />
 
-      <div className="flex-1 flex max-w-[1600px] w-full mx-auto">
-        <Sidebar
+      <div className="flex-1 flex flex-col min-w-0">
+        <Header
           activeTab={activeTab}
-          setActiveTab={setActiveTab}
-          isOpen={mobileSidebarOpen}
-          onClose={() => setMobileSidebarOpen(false)}
+          onToggleMobileMenu={() => setMobileSidebarOpen(!mobileSidebarOpen)}
         />
 
-        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8">
-          {activeTab === 'dashboard' && (
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+          {activeTab === 'dashboard' && !isSessionLocked && (
             <DashboardOverview
               onNavigate={(tab) => setActiveTab(tab)}
               onOpenDetails={handleOpenStudentDetails}
             />
           )}
 
-          {activeTab === 'present' && (
+          {(activeTab === 'mark_attendance' || isSessionLocked) && (
+            <MarkAttendanceView
+              onBackHome={() => setActiveTab('dashboard')}
+              onAfterSubmit={() => setActiveTabState('posted_attendance')}
+              onOpenDetails={handleOpenStudentDetails}
+              onOpenCorrectionModal={handleOpenCorrection}
+            />
+          )}
+
+          {activeTab === 'present' && !isSessionLocked && (
             <PresentStudentsView
               onOpenDetails={handleOpenStudentDetails}
               onOpenCorrectionModal={handleOpenCorrection}
             />
           )}
 
-          {activeTab === 'absent' && (
+          {activeTab === 'absent' && !isSessionLocked && (
             <AbsentStudentsView
               onOpenDetails={handleOpenStudentDetails}
               onOpenCorrectionModal={handleOpenCorrection}
             />
           )}
 
-          {activeTab === 'scanner' && (
+          {activeTab === 'scanner' && !isSessionLocked && (
             <YoloScannerView
               onOpenDetails={handleOpenStudentDetails}
               onOpenCorrectionModal={handleOpenCorrection}
             />
           )}
 
-          {(activeTab === 'posted_attendance' || activeTab === 'reports') && (
+          {(activeTab === 'posted_attendance' || activeTab === 'reports') && !isSessionLocked && (
             <PostedAttendanceView onOpenDetails={handleOpenStudentDetails} />
           )}
 
-          {activeTab === 'settings' && <TeacherSettingsView />}
+          {activeTab === 'subjects' && !isSessionLocked && (
+            <AllottedSubjectsView onStartAttendance={() => setActiveTab('mark_attendance')} />
+          )}
+
+          {activeTab === 'settings' && !isSessionLocked && <TeacherSettingsView />}
         </main>
       </div>
 
@@ -148,7 +183,7 @@ const MainApp: React.FC = () => {
               <span className="text-slate-400 text-sm">|</span>
               <div className="flex items-center gap-2">
                 <Shield className="w-4 h-4 text-amber-400" />
-                <span className="text-sm font-semibold text-white">Administrator Live Scanner Observation</span>
+                <span className="text-sm font-semibold text-white">Scanner Test Mode</span>
               </div>
             </div>
             <span className="text-xs bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-full font-mono font-bold">
@@ -156,7 +191,7 @@ const MainApp: React.FC = () => {
             </span>
           </div>
           <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
-            <YoloScannerView />
+            <AdminScannerTestView />
           </main>
           <ToastContainer />
         </div>

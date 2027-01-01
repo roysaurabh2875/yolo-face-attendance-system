@@ -29,11 +29,13 @@ import {
 interface YoloScannerViewProps {
   onOpenDetails?: (studentId: string) => void;
   onOpenCorrectionModal?: (student: Student, action: 'mark_present' | 'mark_absent') => void;
+  lockedMode?: boolean;
 }
 
 export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
   onOpenDetails,
-  onOpenCorrectionModal
+  onOpenCorrectionModal,
+  lockedMode = false
 }) => {
   const {
     currentSession,
@@ -192,9 +194,31 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
     reason: string;
   }>>([]);
 
+  const isPhoneOrVirtualLabel = (rawLabel: string) => {
+    const lower = (rawLabel || '').toLowerCase();
+    return (
+      lower.includes('phone') ||
+      lower.includes('mobile') ||
+      lower.includes('android') ||
+      lower.includes('iphone') ||
+      lower.includes('windows virtual') ||
+      lower.includes('droidcam') ||
+      lower.includes('iriun') ||
+      lower.includes('camo') ||
+      lower.includes('virtual') ||
+      lower.includes('continuity') ||
+      lower.includes('link to windows') ||
+      lower.includes('epoccam') ||
+      lower.includes('obs')
+    );
+  };
+
+  // Track if we already auto-switched away from a phone/virtual camera to avoid loops
+  const autoSwitchedRef = useRef(false);
+
   // Discover and classify video devices (prioritizing built-in laptop camera)
-  const enumerateCameras = useCallback(async () => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
+  const enumerateCameras = useCallback(async (autoSelect = true) => {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = devices.filter((d) => d.kind === 'videoinput');
@@ -202,29 +226,23 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
       const classified = videoInputs.map((d, index) => {
         const rawLabel = d.label || `Camera ${index + 1}`;
         const lower = rawLabel.toLowerCase();
-
-        const isPhoneOrVirtual =
-          lower.includes('phone') ||
-          lower.includes('droidcam') ||
-          lower.includes('iriun') ||
-          lower.includes('camo') ||
-          lower.includes('virtual') ||
-          lower.includes('continuity') ||
-          lower.includes('link to windows') ||
-          lower.includes('epoccam') ||
-          lower.includes('obs');
+        const isPhoneOrVirtual = isPhoneOrVirtualLabel(rawLabel);
 
         const isLaptop =
-          lower.includes('integrated') ||
-          lower.includes('internal') ||
-          lower.includes('laptop') ||
-          lower.includes('builtin') ||
-          lower.includes('front') ||
-          lower.includes('hd webcam') ||
-          lower.includes('webcam') ||
-          !isPhoneOrVirtual;
+          !isPhoneOrVirtual &&
+          (lower.includes('integrated') ||
+            lower.includes('internal') ||
+            lower.includes('laptop') ||
+            lower.includes('builtin') ||
+            lower.includes('built-in') ||
+            lower.includes('front') ||
+            lower.includes('facetime') ||
+            lower.includes('hd webcam') ||
+            lower.includes('webcam') ||
+            lower.includes('usb') ||
+            Boolean(d.label));
 
-        const displayName = isLaptop && !isPhoneOrVirtual
+        const displayName = isLaptop
           ? `💻 ${rawLabel || 'Laptop Webcam'}`
           : isPhoneOrVirtual
           ? `📱 ${rawLabel || 'Phone / Virtual'}`
@@ -233,7 +251,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
         return {
           deviceId: d.deviceId,
           label: displayName,
-          isLaptop: isLaptop && !isPhoneOrVirtual
+          isLaptop
         };
       });
 
@@ -241,67 +259,120 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
       classified.sort((a, b) => (b.isLaptop ? 1 : 0) - (a.isLaptop ? 1 : 0));
       setVideoDevices(classified);
 
-      // Auto-select laptop camera if not currently selected
-      if (classified.length > 0) {
+      // Auto-select laptop camera when requested and devices have real IDs
+      const withIds = classified.filter((c) => Boolean(c.deviceId));
+      if (autoSelect && withIds.length > 0) {
+        const best = withIds.find((c) => c.isLaptop) || withIds[0];
         setSelectedDeviceId((current) => {
-          if (current && classified.some((c) => c.deviceId === current)) {
+          if (current && withIds.some((c) => c.deviceId === current)) {
             return current;
           }
-          const best = classified.find((c) => c.isLaptop) || classified[0];
           return best.deviceId;
         });
       }
+      return classified;
     } catch (err) {
       console.warn('Camera enumeration error:', err);
+      return [];
     }
   }, []);
 
-  // Enumerate cameras on component mount
+  // Enumerate cameras and warm up backend AI model on component mount
   useEffect(() => {
-    enumerateCameras();
+    enumerateCameras(true);
+    api.warmupScanner().catch(() => {});
   }, [enumerateCameras]);
 
   // Handle webcam stream start/stop and device switching
   useEffect(() => {
     let stream: MediaStream | null = null;
+    let cancelled = false;
+
+    const attachAndVerify = async (s: MediaStream) => {
+      if (cancelled) {
+        s.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      const activeTrack = s.getVideoTracks()[0];
+      const activeLabel = activeTrack?.label || '';
+      const activeDevId = activeTrack?.getSettings?.().deviceId || '';
+
+      // Refresh labels with permission granted
+      const devices = await enumerateCameras(false);
+      if (cancelled) {
+        s.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      // If browser accidentally opened a phone/virtual camera and a laptop webcam exists, switch ONCE
+      if (!autoSwitchedRef.current && isPhoneOrVirtualLabel(activeLabel)) {
+        const laptopCam = devices.find((d) => d.isLaptop && d.deviceId && d.deviceId !== activeDevId);
+        if (laptopCam) {
+          autoSwitchedRef.current = true;
+          s.getTracks().forEach((track) => track.stop());
+          setSelectedDeviceId(laptopCam.deviceId);
+          return;
+        }
+      }
+
+      stream = s;
+      if (videoRef.current) {
+        videoRef.current.srcObject = s;
+        videoRef.current.play().catch(() => {});
+      }
+      if (activeDevId && !selectedDeviceId) {
+        setSelectedDeviceId(activeDevId);
+      }
+      setWebcamError(null);
+    };
+
     if (useWebcam) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const msg = window.isSecureContext
+          ? 'Camera API is not supported in this browser.'
+          : 'Camera access requires HTTPS on network URLs. Open this site using https:// instead of http:// and accept the local certificate warning.';
+        setWebcamError(msg);
+        addToast('error', 'Camera Unavailable', msg);
+        setUseWebcam(false);
+        return;
+      }
+
+      // Use `exact` when a specific deviceId is selected so the browser never silently swaps to Phone Link
       const constraints: MediaStreamConstraints = {
         video: selectedDeviceId
           ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
           : { width: { ideal: 640 }, height: { ideal: 480 } }
       };
 
-      navigator.mediaDevices?.getUserMedia(constraints)
-        .then((s) => {
-          stream = s;
-          if (videoRef.current) {
-            videoRef.current.srcObject = s;
-            videoRef.current.play().catch(() => {});
-          }
-          setWebcamError(null);
-          // Re-enumerate to get full device labels after permission is granted
-          enumerateCameras();
-        })
+      navigator.mediaDevices.getUserMedia(constraints)
+        .then(attachAndVerify)
         .catch((err) => {
-          console.warn('Specific device constraint failed, trying generic constraints:', err);
-          navigator.mediaDevices?.getUserMedia({ video: { width: 640, height: 480 } })
-            .then((s) => {
-              stream = s;
-              if (videoRef.current) {
-                videoRef.current.srcObject = s;
-                videoRef.current.play().catch(() => {});
-              }
-              setWebcamError(null);
-              enumerateCameras();
-            })
-            .catch(() => {
-              setWebcamError('Camera access not permitted or unavailable. Displaying AI Vision Canvas.');
+          if (cancelled) return;
+          console.warn('Exact device constraint failed, trying fallback:', err);
+          navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } } })
+            .then(attachAndVerify)
+            .catch((fallbackErr: any) => {
+              if (cancelled) return;
+              const errName = fallbackErr?.name || '';
+              const msg =
+                errName === 'NotAllowedError'
+                  ? 'Camera permission denied. Allow camera access in your browser site settings and try again.'
+                  : errName === 'NotFoundError'
+                  ? 'No camera device found on this device.'
+                  : errName === 'NotReadableError'
+                  ? 'Camera is already in use by another app or tab.'
+                  : 'Camera access not permitted or unavailable.';
+              setWebcamError(msg);
+              addToast('error', 'Camera Error', msg);
               setUseWebcam(false);
             });
         });
+    } else {
+      autoSwitchedRef.current = false;
     }
 
     return () => {
+      cancelled = true;
       if (stream) {
         stream.getTracks().forEach((track) => track.stop());
       }
@@ -406,7 +477,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
       } finally {
         isScanning = false;
       }
-    }, 1500);
+    }, 900);
 
     return () => clearInterval(interval);
   }, [useWebcam, sessionStatus, currentSession.id, presentRecords, refreshData]);
@@ -423,7 +494,8 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Session Controller Header */}
+      {/* Session Controller Header (hidden when embedded in locked Mark Attendance page) */}
+      {!lockedMode && (
       <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
@@ -432,7 +504,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900 leading-tight">
-                YOLOv8 Attendance Camera Stream & Session Controller
+                Face Recognition Camera Stream & Session Controller
               </h1>
               <p className="text-xs text-slate-500 mt-0.5">
                 AI computer vision attendance scanner for {selectedBatch ? `${selectedBatch.batch_name} (${selectedBatch.student_count} students)` : selectedClassId} · {selectedSubjectCode}
@@ -441,29 +513,36 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
           </div>
         </div>
 
-        {/* Session Batch Selector & Actions */}
+        {/* Session Batch Selector (LOCKED during active session) & Actions */}
         <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            value={selectedBatchId ?? ''}
-            onChange={(e) => {
-              const val = e.target.value ? parseInt(e.target.value, 10) : null;
-              setSelectedBatchId(val);
-              const chosen = batches.find((b) => b.batch_id === val);
-              if (chosen) {
-                setSelectedClassId(chosen.batch_code);
-                setSelectedSection(chosen.batch_code);
-              }
-              refreshData(val);
-            }}
-            className="px-3 py-2 text-xs font-bold bg-blue-50 border border-blue-200 text-blue-950 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500"
-            title="Choose the batch for this attendance session"
-          >
-            {batches.map((b) => (
-              <option key={b.batch_id} value={b.batch_id}>
-                {b.batch_name} ({b.student_count})
-              </option>
-            ))}
-          </select>
+          {sessionStatus === 'in_progress' ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-amber-50 border border-amber-300 text-amber-900 rounded-lg">
+              <Lock className="w-3.5 h-3.5 text-amber-700" />
+              {selectedBatch ? `${selectedBatch.batch_name} (${selectedBatch.batch_code})` : selectedClassId} · Locked
+            </span>
+          ) : (
+            <select
+              value={selectedBatchId ?? ''}
+              onChange={(e) => {
+                const val = e.target.value ? parseInt(e.target.value, 10) : null;
+                setSelectedBatchId(val);
+                const chosen = batches.find((b) => b.batch_id === val);
+                if (chosen) {
+                  setSelectedClassId(chosen.batch_code);
+                  setSelectedSection(chosen.batch_code);
+                }
+                refreshData(val);
+              }}
+              className="px-3 py-2 text-xs font-bold bg-blue-50 border border-blue-200 text-blue-950 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+              title="Choose the batch for this attendance session"
+            >
+              {batches.map((b) => (
+                <option key={b.batch_id} value={b.batch_id}>
+                  {b.batch_name} ({b.student_count})
+                </option>
+              ))}
+            </select>
+          )}
           {sessionStatus === 'scheduled' && (
             <button
               onClick={startSession}
@@ -511,6 +590,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* Main Scanner Section */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -538,7 +618,10 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                   <Laptop className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                   <select
                     value={selectedDeviceId}
-                    onChange={(e) => setSelectedDeviceId(e.target.value)}
+                    onChange={(e) => {
+                      autoSwitchedRef.current = true;
+                      setSelectedDeviceId(e.target.value);
+                    }}
                     className="bg-transparent text-slate-200 text-xs focus:outline-hidden cursor-pointer max-w-[190px] truncate"
                     title="Select Camera Input (Pick Laptop Webcam to avoid phone camera)"
                   >
@@ -577,6 +660,21 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Camera Error / HTTPS Warning Banner */}
+          {webcamError && (
+            <div className="px-4 py-2.5 bg-rose-950/90 border-b border-rose-500/40 flex items-center gap-2 text-xs text-rose-100">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span className="flex-1">{webcamError}</span>
+              <button
+                type="button"
+                onClick={() => setWebcamError(null)}
+                className="text-rose-300 hover:text-white text-[11px] font-semibold px-2 py-0.5 rounded bg-rose-900/60"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Viewfinder Display */}
           <div className="relative aspect-video w-full bg-slate-950 flex items-center justify-center overflow-hidden">
@@ -856,23 +954,20 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
                 <span className="font-semibold text-slate-800">{currentSession.room}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">Instructor:</span>
-                <span className="font-semibold text-slate-800">{currentSession.teacherName}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-100">
                 <span className="text-slate-500">Face Recognition Method:</span>
                 <span className="font-semibold text-emerald-700">YOLOv8 Dual-Stage</span>
               </div>
               <div className="flex justify-between py-1">
                 <span className="text-slate-500">Verification Threshold:</span>
-                <span className="font-mono text-slate-800">&ge; 85.0% Cosine Match</span>
+                <span className="font-mono text-slate-800">&ge; 50.0% Cosine Match</span>
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Historical Sessions Table */}
+      {/* Historical Sessions Table (hidden when embedded in locked Mark Attendance page) */}
+      {!lockedMode && (
       <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1122,6 +1217,7 @@ export const YoloScannerView: React.FC<YoloScannerViewProps> = ({
           </table>
         </div>
       </div>
+      )}
     </div>
   );
 };

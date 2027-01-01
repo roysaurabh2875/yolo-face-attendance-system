@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 import base64
+import threading
 from datetime import datetime, date, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -13,10 +14,10 @@ import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, text
 from sqlalchemy.orm import Session
 
-from backend.database import get_db, SessionLocal
+from backend.database import get_db, SessionLocal, engine, PRIVATE_DIR, PROJECT_DIR
 from backend.models import Student, AttendanceSession, Attendance, AttendanceAudit, Subject, Enrollment, Batch, BatchStudent
 from backend.academic_models import Teacher, AcademicClass, TeachingAssignment, ClassStudentAssignment, Classroom, Timetable
 from backend.schedule_models import AttendanceSessionSchedule, AttendanceSessionRoster
@@ -26,25 +27,74 @@ from backend.password_security import hash_password
 
 router = APIRouter(tags=["Live Attendance & YOLO Integration"])
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
-PRIVATE_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "FaceAttendancePrivate"
 YOLO_WEIGHTS = PROJECT_DIR / "ai" / "weights" / "yolov8n-face.pt"
 
-# Global lazy loaders for AI models
+# Global loaders for AI models (thread-safe, pre-warmed on server startup)
 _yolo_model = None
 _face_app = None
 _embeddings_cache = None
+_model_lock = threading.Lock()
+_models_ready = False
+
+
+def ensure_attendance_confidence_column():
+    """Ensure attendance.confidence_score column exists (idempotent)."""
+    with engine.begin() as conn:
+        result = conn.execute(text("""
+            SELECT COUNT(*) FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'attendance'
+              AND COLUMN_NAME = 'confidence_score'
+        """))
+        if (result.scalar() or 0) == 0:
+            conn.execute(text("""
+                ALTER TABLE attendance
+                ADD COLUMN confidence_score FLOAT NULL AFTER source
+            """))
 
 
 def get_yolo_model():
     global _yolo_model
     if _yolo_model is None:
-        if YOLO_WEIGHTS.is_file():
-            from ultralytics import YOLO
-            _yolo_model = YOLO(str(YOLO_WEIGHTS))
-        else:
-            print(f"Warning: YOLO weights not found at {YOLO_WEIGHTS}")
+        with _model_lock:
+            if _yolo_model is None and YOLO_WEIGHTS.is_file():
+                from ultralytics import YOLO
+                _yolo_model = YOLO(str(YOLO_WEIGHTS))
+            elif _yolo_model is None:
+                print(f"Warning: YOLO weights not found at {YOLO_WEIGHTS}")
     return _yolo_model
+
+
+def get_face_app():
+    global _face_app
+    if _face_app is None:
+        with _model_lock:
+            if _face_app is None:
+                from insightface.app import FaceAnalysis
+                app_inst = FaceAnalysis(
+                    name="buffalo_l",
+                    providers=["CPUExecutionProvider"],
+                    allowed_modules=["detection", "recognition"]
+                )
+                app_inst.prepare(ctx_id=-1, det_size=(320, 320))
+                _face_app = app_inst
+    return _face_app
+
+
+def warmup_ai_models():
+    """Pre-load InsightFace recognition model and embeddings cache in background."""
+    global _models_ready
+    try:
+        t0 = time.time()
+        get_face_embeddings()
+        app_inst = get_face_app()
+        # Run a tiny dummy inference so ONNX Runtime allocates CPU execution buffers up front
+        dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+        app_inst.get(dummy)
+        _models_ready = True
+        print(f"[AI Warmup] InsightFace buffalo_l + embeddings ready in {time.time() - t0:.2f}s")
+    except Exception as ex:
+        print(f"[AI Warmup] Warning: {ex}")
 
 
 def get_face_embeddings(force_reload: bool = False):
@@ -97,7 +147,8 @@ def system_health():
         "timestamp": datetime.now().isoformat(),
         "database": "connected",
         "yolo_model_available": yolo_ready,
-        "face_embeddings_available": emb_ready
+        "face_embeddings_available": emb_ready,
+        "ai_models_ready": _models_ready
     }
 
 
@@ -360,6 +411,45 @@ class SessionControlBody(BaseModel):
     session_id: Optional[int] = None
     subject_id: Optional[int] = None
     subject_code: Optional[str] = None
+    session_date: Optional[str] = None
+    time_slot: Optional[str] = None
+
+
+@router.get("/api/sessions/options")
+def get_session_options(db: Session = Depends(get_db)):
+    """Returns active batches and subjects so faculty can configure a session before starting."""
+    batches = db.query(Batch).filter(Batch.is_active == True).order_by(Batch.batch_code.asc()).all()
+    count_rows = (
+        db.query(BatchStudent.batch_id, func.count(BatchStudent.student_id))
+        .join(Student, BatchStudent.student_id == Student.student_id)
+        .filter(Student.is_active == True)
+        .group_by(BatchStudent.batch_id)
+        .all()
+    )
+    counts = {bid: cnt for bid, cnt in count_rows}
+
+    subjects = db.query(Subject).order_by(Subject.subject_code.asc()).all()
+    return {
+        "batches": [
+            {
+                "batch_id": b.batch_id,
+                "batch_code": b.batch_code,
+                "batch_name": b.batch_name,
+                "description": b.description or "",
+                "is_active": bool(b.is_active),
+                "student_count": counts.get(b.batch_id, 0),
+            }
+            for b in batches
+        ],
+        "subjects": [
+            {
+                "subject_id": s.subject_id,
+                "code": s.subject_code,
+                "name": s.subject_name,
+            }
+            for s in subjects
+        ],
+    }
 
 
 def _resolve_subject_id(db: Session, subject_id: Optional[int] = None, subject_code: Optional[str] = None) -> int:
@@ -436,7 +526,17 @@ def get_active_session_data(
     subject_code: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    session = get_or_create_active_session(db, batch_id=batch_id, subject_code=subject_code)
+    # If ANY session is strictly ACTIVE (in progress), always return THAT locked session
+    running_session = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.status == "ACTIVE")
+        .order_by(AttendanceSession.session_id.desc())
+        .first()
+    )
+    if running_session:
+        session = running_session
+    else:
+        session = get_or_create_active_session(db, batch_id=batch_id, subject_code=subject_code)
     subject = db.get(Subject, session.subject_id)
     batch_info = _get_session_batch_info(db, session)
     students = _get_session_students(db, session)
@@ -479,7 +579,7 @@ def get_active_session_data(
             "timeSlot": "09:30 AM - 12:15 PM",
             "status": current_status,
             "method": "manual" if is_manual else ("face_recognition" if (rec and rec.source == "FACE") else None),
-            "confidenceScore": 0.965 if (rec and rec.source == "FACE") else None,
+            "confidenceScore": round(float(rec.confidence_score), 4) if (rec and rec.source == "FACE" and rec.confidence_score is not None) else None,
             "timestamp": rec.marked_at.strftime("%I:%M:%S %p") if (rec and rec.marked_at) else None,
             "modifiedByTeacherName": audit_entry.changed_by if (is_manual and audit_entry) else None,
             "modificationReason": audit_entry.reason if (is_manual and audit_entry) else None,
@@ -525,15 +625,120 @@ def start_active_session(
     session_id = body.session_id if body else None
     subject_id = body.subject_id if body else None
     subject_code = body.subject_code if body else None
+    session_date_str = body.session_date if body else None
+
+    target_date = date.today()
+    if session_date_str:
+        try:
+            target_date = date.fromisoformat(session_date_str)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid session date format. Use YYYY-MM-DD.")
+
+    # Enforce strict lock: refuse starting a different batch while an ACTIVE session is running
+    running = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.status == "ACTIVE")
+        .order_by(AttendanceSession.session_id.desc())
+        .first()
+    )
+    if running:
+        if batch_id is not None and running.batch_id != batch_id:
+            b_obj = db.get(Batch, running.batch_id) if running.batch_id else None
+            b_label = b_obj.batch_name if b_obj else (running.section or "another batch")
+            raise HTTPException(
+                status_code=409,
+                detail=f"An attendance session is already active for {b_label}. Submit it before starting another batch."
+            )
+        return {
+            "status": "success",
+            "session_status": "in_progress",
+            "session_id": running.session_id,
+            "batch_id": running.batch_id,
+        }
+
+    # Resolve target subject & batch
+    subj_id = _resolve_subject_id(db, subject_id=subject_id, subject_code=subject_code)
+    batch = db.get(Batch, batch_id) if batch_id is not None else None
+    if batch_id is not None and not batch:
+        raise HTTPException(status_code=404, detail="Selected batch not found.")
 
     session = db.get(AttendanceSession, session_id) if session_id else None
+    if session and session.status == "REVIEW":
+        # Reuse existing REVIEW session only if it matches the requested batch
+        if batch_id is not None and session.batch_id != batch_id:
+            session = None
+        else:
+            # Update subject/date if no attendance records exist yet
+            has_recs = db.query(Attendance).filter(Attendance.session_id == session.session_id).first() is not None
+            if not has_recs:
+                target_section = batch.batch_code if batch else session.section
+                conflict = db.query(AttendanceSession).filter(
+                    AttendanceSession.subject_id == subj_id,
+                    AttendanceSession.section == target_section,
+                    AttendanceSession.session_date == target_date,
+                    AttendanceSession.period_number == session.period_number,
+                    AttendanceSession.session_id != session.session_id,
+                ).first()
+                if conflict:
+                    latest = db.query(AttendanceSession).filter(
+                        AttendanceSession.subject_id == subj_id,
+                        AttendanceSession.section == target_section,
+                        AttendanceSession.session_date == target_date,
+                    ).order_by(AttendanceSession.period_number.desc()).first()
+                    session.period_number = (latest.period_number + 1) if latest else 1
+                session.subject_id = subj_id
+                session.session_date = target_date
+
     if not session:
-        session = get_or_create_active_session(db, batch_id=batch_id, subject_id=subject_id, subject_code=subject_code)
+        section_label = batch.batch_code if batch else "ALL"
+        # Reuse a clean empty REVIEW session for this exact batch if one exists
+        existing_review = (
+            db.query(AttendanceSession)
+            .filter(AttendanceSession.status == "REVIEW", AttendanceSession.batch_id == batch_id)
+            .order_by(AttendanceSession.session_id.desc())
+            .first()
+        )
+        if existing_review:
+            has_recs = db.query(Attendance).filter(Attendance.session_id == existing_review.session_id).first() is not None
+            if not has_recs:
+                latest = db.query(AttendanceSession).filter(
+                    AttendanceSession.subject_id == subj_id,
+                    AttendanceSession.section == section_label,
+                    AttendanceSession.session_date == target_date,
+                    AttendanceSession.session_id != existing_review.session_id,
+                ).order_by(AttendanceSession.period_number.desc()).first()
+                existing_review.subject_id = subj_id
+                existing_review.session_date = target_date
+                existing_review.period_number = (latest.period_number + 1) if latest else 1
+            session = existing_review
+        else:
+            latest = db.query(AttendanceSession).filter(
+                AttendanceSession.subject_id == subj_id,
+                AttendanceSession.section == section_label,
+                AttendanceSession.session_date == target_date,
+            ).order_by(AttendanceSession.period_number.desc()).first()
+            session = AttendanceSession(
+                subject_id=subj_id,
+                batch_id=batch.batch_id if batch else None,
+                section=section_label,
+                session_date=target_date,
+                period_number=(latest.period_number + 1) if latest else 1,
+                status="ACTIVE",
+                started_at=datetime.now(timezone.utc),
+            )
+            db.add(session)
+
     session.status = "ACTIVE"
     if not session.started_at:
         session.started_at = datetime.now(timezone.utc)
     db.commit()
-    return {"status": "success", "session_status": "in_progress", "session_id": session.session_id, "batch_id": session.batch_id}
+    db.refresh(session)
+    return {
+        "status": "success",
+        "session_status": "in_progress",
+        "session_id": session.session_id,
+        "batch_id": session.batch_id,
+    }
 
 
 @router.post("/api/sessions/pause-active")
@@ -770,6 +975,7 @@ def get_posted_session_records(session_id: int, db: Session = Depends(get_db)):
             "batch_code": batch_info["batch_code"],
             "status": status,
             "source": source,
+            "confidence_score": round(float(rec.confidence_score), 4) if (rec and rec.source == "FACE" and rec.confidence_score is not None) else None,
             "timestamp": timestamp,
             "subject_code": subj.subject_code if subj else "CP301",
             "subject_name": subj.subject_name if subj else "Competitive Programming",
@@ -940,6 +1146,7 @@ def manual_correction(body: ManualCorrectionBody, db: Session = Depends(get_db))
     if rec:
         rec.status = new_status
         rec.source = "MANUAL"
+        rec.confidence_score = None
         rec.marked_at = datetime.now(timezone.utc)
     else:
         rec = Attendance(
@@ -947,6 +1154,7 @@ def manual_correction(body: ManualCorrectionBody, db: Session = Depends(get_db))
             student_id=student.student_id,
             status=new_status,
             source="MANUAL",
+            confidence_score=None,
             marked_at=datetime.now(timezone.utc)
         )
         db.add(rec)
@@ -1012,11 +1220,127 @@ class DetectFrameBody(BaseModel):
     min_confidence: Optional[float] = 0.50
 
 
+@router.post("/api/yolo/warmup")
+def trigger_ai_warmup():
+    if not _models_ready:
+        threading.Thread(target=warmup_ai_models, daemon=True).start()
+    return {"ready": _models_ready}
+
+
+@router.post("/api/yolo/test-frame")
+def test_frame_scanner(body: DetectFrameBody, db: Session = Depends(get_db)):
+    """
+    Read-only scanner test endpoint for Admin diagnostics.
+    Recognizes the primary face in the frame against enrolled embeddings
+    WITHOUT creating any attendance session or modifying any DB records.
+    """
+    t0 = time.time()
+    raw_b64 = body.image
+    if "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+
+    try:
+        img_bytes = base64.b64decode(raw_b64)
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError("Could not decode image")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image format: {e}")
+
+    h_img, w_img = frame.shape[:2]
+    student_ids, embeddings, lookup = get_face_embeddings()
+    threshold = float(body.min_confidence if body.min_confidence is not None else 0.50)
+    detections = []
+
+    try:
+        face_app = get_face_app()
+        detected_faces = face_app.get(frame)
+
+        valid_faces = [
+            f for f in detected_faces
+            if float(getattr(f, "det_score", 0.0) or 0.0) >= 0.40
+        ]
+        if valid_faces:
+            primary_face = max(
+                valid_faces,
+                key=lambda f: max(0.0, float(f.bbox[2] - f.bbox[0])) * max(0.0, float(f.bbox[3] - f.bbox[1])),
+            )
+            valid_faces = [primary_face]
+
+        for i, f in enumerate(valid_faces):
+            fx1, fy1, fx2, fy2 = map(int, f.bbox)
+            det_conf = float(getattr(f, "det_score", 0.0) or 0.0)
+
+            x_pct = max(0.0, min(100.0, (fx1 / w_img) * 100))
+            y_pct = max(0.0, min(100.0, (fy1 / h_img) * 100))
+            w_pct = max(2.0, min(100.0, ((fx2 - fx1) / w_img) * 100))
+            h_pct = max(2.0, min(100.0, ((fy2 - fy1) / h_img) * 100))
+
+            matched_student = None
+            best_sim = 0.0
+
+            if embeddings is not None and len(embeddings) > 0 and f.embedding is not None:
+                emb = f.embedding / np.maximum(np.linalg.norm(f.embedding), 1e-8)
+                sims = np.dot(embeddings, emb)
+                best_idx = int(np.argmax(sims))
+                best_sim = float(sims[best_idx])
+                if best_sim >= threshold:
+                    s_id = str(student_ids[best_idx])
+                    matched_student = lookup.get(s_id)
+
+            if matched_student:
+                sid = matched_student.get("student_id")
+                stu = db.get(Student, sid)
+                real_score = round(best_sim, 4)
+                detections.append({
+                    "id": f"test-{i}-{int(time.time() * 1000)}",
+                    "student_id": sid,
+                    "name": stu.name if stu else matched_student.get("name"),
+                    "roll_number": stu.roll_number if stu else matched_student.get("roll_number"),
+                    "department": stu.department if stu else matched_student.get("department", ""),
+                    "photo_url": f"/api/students/{sid}/photo",
+                    "label": f"{matched_student.get('name')} [{matched_student.get('roll_number')}]",
+                    "confidence": f"{real_score * 100:.1f}%",
+                    "confidence_score": real_score,
+                    "x": round(x_pct, 1),
+                    "y": round(y_pct, 1),
+                    "w": round(w_pct, 1),
+                    "h": round(h_pct, 1),
+                    "status": "recognized",
+                })
+            else:
+                detections.append({
+                    "id": f"test-unrec-{i}-{int(time.time() * 1000)}",
+                    "label": "Unrecognized Face",
+                    "confidence": f"{best_sim * 100:.1f}%",
+                    "confidence_score": round(best_sim, 4),
+                    "det_confidence": round(det_conf, 4),
+                    "x": round(x_pct, 1),
+                    "y": round(y_pct, 1),
+                    "w": round(w_pct, 1),
+                    "h": round(h_pct, 1),
+                    "status": "unrecognized",
+                })
+    except Exception as ex:
+        print(f"Scanner test exception: {ex}")
+
+    return {
+        "status": "success",
+        "face_count": len(detections),
+        "detections": detections,
+        "inference_ms": round((time.time() - t0) * 1000),
+        "threshold": threshold,
+        "processed_at": datetime.now().isoformat(),
+    }
+
+
 @router.post("/api/yolo/detect-frame")
 def detect_frame_yolo(body: DetectFrameBody, db: Session = Depends(get_db)):
     """
-    Receives camera frame from React frontend, runs YOLOv8 face detection,
-    computes face embeddings, identifies student, and records attendance.
+    Receives camera frame from React frontend, runs fast single-pass InsightFace
+    detection + ArcFace embedding recognition, identifies student, and records
+    the real cosine-similarity confidence score in MySQL.
     """
     raw_b64 = body.image
     if "," in raw_b64:
@@ -1032,169 +1356,156 @@ def detect_frame_yolo(body: DetectFrameBody, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=f"Invalid image format: {e}")
 
     h_img, w_img = frame.shape[:2]
-    yolo = get_yolo_model()
     student_ids, embeddings, lookup = get_face_embeddings()
-
     detections = []
 
-    # Run YOLO face detection
-    if yolo is not None:
-        try:
-            results = yolo.predict(source=frame, conf=0.40, imgsz=640, device="cpu", verbose=False)
-            boxes = results[0].boxes
+    try:
+        face_app = get_face_app()
+        detected_faces = face_app.get(frame)
 
-            session = None
-            if body.session_id and body.session_id.isdigit():
-                session = db.get(AttendanceSession, int(body.session_id))
-            if not session:
-                session = get_or_create_active_session(db)
+        session = None
+        if body.session_id and body.session_id.isdigit():
+            session = db.get(AttendanceSession, int(body.session_id))
+        if not session:
+            session = get_or_create_active_session(db)
 
-            # Lazy load InsightFace for recognition if needed
-            global _face_app
-            if _face_app is None:
-                try:
-                    from insightface.app import FaceAnalysis
-                    _face_app = FaceAnalysis(
-                        name="buffalo_l",
-                        providers=["CPUExecutionProvider"],
-                        allowed_modules=["detection", "recognition"]
-                    )
-                    _face_app.prepare(ctx_id=-1, det_size=(640, 640))
-                except Exception as ex:
-                    print(f"InsightFace load warning: {ex}")
+        # Capture only the single primary (largest) face per frame
+        valid_faces = [
+            f for f in detected_faces
+            if float(getattr(f, "det_score", 0.0) or 0.0) >= 0.40
+        ]
+        if valid_faces:
+            primary_face = max(
+                valid_faces,
+                key=lambda f: max(0.0, float(f.bbox[2] - f.bbox[0])) * max(0.0, float(f.bbox[3] - f.bbox[1])),
+            )
+            valid_faces = [primary_face]
 
-            detected_faces = []
-            if _face_app is not None:
-                try:
-                    detected_faces = _face_app.get(frame)
-                except Exception as ex:
-                    print(f"FaceAnalysis inference error: {ex}")
+        threshold = float(body.min_confidence if body.min_confidence is not None else 0.50)
 
-            for i, box in enumerate(boxes):
-                xyxy = box.xyxy[0].cpu().numpy()
-                x1, y1, x2, y2 = map(int, xyxy)
-                conf = float(box.conf[0].cpu().numpy())
+        for i, f in enumerate(valid_faces):
+            fx1, fy1, fx2, fy2 = map(int, f.bbox)
+            det_conf = float(getattr(f, "det_score", 0.0) or 0.0)
 
-                # Normalized percentages for frontend bounding box CSS
-                x_pct = max(0.0, min(100.0, (x1 / w_img) * 100))
-                y_pct = max(0.0, min(100.0, (y1 / h_img) * 100))
-                w_pct = max(2.0, min(100.0, ((x2 - x1) / w_img) * 100))
-                h_pct = max(2.0, min(100.0, ((y2 - y1) / h_img) * 100))
+            # Normalized percentages for frontend bounding box CSS
+            x_pct = max(0.0, min(100.0, (fx1 / w_img) * 100))
+            y_pct = max(0.0, min(100.0, (fy1 / h_img) * 100))
+            w_pct = max(2.0, min(100.0, ((fx2 - fx1) / w_img) * 100))
+            h_pct = max(2.0, min(100.0, ((fy2 - fy1) / h_img) * 100))
 
-                matched_student = None
-                matched_conf = conf
+            matched_student = None
+            matched_conf = det_conf
 
-                # Compare with InsightFace extracted embeddings
-                if detected_faces and len(embeddings) > 0:
-                    for f in detected_faces:
-                        fx1, fy1, fx2, fy2 = f.bbox
-                        # Check overlap with YOLO box
-                        if max(x1, fx1) < min(x2, fx2) and max(y1, fy1) < min(y2, fy2):
-                            if f.embedding is not None:
-                                emb = f.embedding / np.maximum(np.linalg.norm(f.embedding), 1e-8)
-                                sims = np.dot(embeddings, emb)
-                                best_idx = int(np.argmax(sims))
-                                best_sim = float(sims[best_idx])
-                                if best_sim >= 0.45:
-                                    s_id = str(student_ids[best_idx])
-                                    matched_student = lookup.get(s_id)
-                                    matched_conf = best_sim
-                            break
+            if embeddings is not None and len(embeddings) > 0 and f.embedding is not None:
+                emb = f.embedding / np.maximum(np.linalg.norm(f.embedding), 1e-8)
+                sims = np.dot(embeddings, emb)
+                best_idx = int(np.argmax(sims))
+                best_sim = float(sims[best_idx])
+                if best_sim >= threshold:
+                    s_id = str(student_ids[best_idx])
+                    matched_student = lookup.get(s_id)
+                    matched_conf = best_sim
 
-                if matched_student:
-                    student_id = matched_student.get("student_id")
-                    student_name = matched_student.get("name")
-                    roll_number = matched_student.get("roll_number")
+            if matched_student:
+                student_id = matched_student.get("student_id")
+                student_name = matched_student.get("name")
+                roll_number = matched_student.get("roll_number")
+                real_score = round(float(matched_conf), 4)
 
-                    # Check if student belongs to the active session's batch (when batch is set)
-                    in_session_batch = True
-                    batch_label = ""
-                    if session and session.batch_id is not None:
-                        b_row = db.query(BatchStudent).filter(
-                            BatchStudent.batch_id == session.batch_id,
-                            BatchStudent.student_id == student_id,
-                        ).first()
-                        if not b_row:
-                            in_session_batch = False
-                            b_obj = db.get(Batch, session.batch_id)
-                            batch_label = b_obj.batch_code if b_obj else (session.section or "")
+                # Check if student belongs to the active session's batch (when batch is set)
+                in_session_batch = True
+                batch_label = ""
+                if session and session.batch_id is not None:
+                    b_row = db.query(BatchStudent).filter(
+                        BatchStudent.batch_id == session.batch_id,
+                        BatchStudent.student_id == student_id,
+                    ).first()
+                    if not b_row:
+                        in_session_batch = False
+                        b_obj = db.get(Batch, session.batch_id)
+                        batch_label = b_obj.batch_code if b_obj else (session.section or "")
 
-                    if not in_session_batch:
-                        detections.append({
-                            "id": f"det-wb-{i}-{int(time.time()*1000)}",
-                            "student_id": student_id,
-                            "name": student_name,
-                            "roll_number": roll_number,
-                            "label": f"{student_name} [{roll_number}]",
-                            "confidence": f"{matched_conf * 100:.1f}%",
-                            "confidence_score": matched_conf,
-                            "attendance_state": "wrong_batch",
-                            "message": f"Not in Batch {batch_label}",
-                            "x": round(x_pct, 1),
-                            "y": round(y_pct, 1),
-                            "w": round(w_pct, 1),
-                            "h": round(h_pct, 1),
-                            "status": "low_confidence"
-                        })
-                        continue
-
-                    attendance_state = "marked_now"
-                    # Mark present in database session
-                    if session and session.status in ("ACTIVE", "REVIEW"):
-                        rec = db.query(Attendance).filter(
-                            Attendance.session_id == session.session_id,
-                            Attendance.student_id == student_id
-                        ).first()
-                        if not rec:
-                            rec = Attendance(
-                                session_id=session.session_id,
-                                student_id=student_id,
-                                status="PRESENT",
-                                source="FACE",
-                                marked_at=datetime.now(timezone.utc)
-                            )
-                            db.add(rec)
-                            db.commit()
-                            attendance_state = "marked_now"
-                        elif rec.status == "PRESENT":
-                            attendance_state = "already_marked"
-                        else:
-                            rec.status = "PRESENT"
-                            rec.source = "FACE"
-                            rec.marked_at = datetime.now(timezone.utc)
-                            db.commit()
-                            attendance_state = "marked_now"
-
+                if not in_session_batch:
                     detections.append({
-                        "id": f"det-{i}-{int(time.time()*1000)}",
+                        "id": f"det-wb-{i}-{int(time.time()*1000)}",
                         "student_id": student_id,
                         "name": student_name,
                         "roll_number": roll_number,
                         "label": f"{student_name} [{roll_number}]",
-                        "confidence": f"{matched_conf * 100:.1f}%",
-                        "confidence_score": matched_conf,
-                        "attendance_state": attendance_state,
-                        "message": "Already Marked" if attendance_state == "already_marked" else "Attendance Marked",
+                        "confidence": f"{real_score * 100:.1f}%",
+                        "confidence_score": real_score,
+                        "attendance_state": "wrong_batch",
+                        "message": f"Not in Batch {batch_label}",
                         "x": round(x_pct, 1),
                         "y": round(y_pct, 1),
                         "w": round(w_pct, 1),
                         "h": round(h_pct, 1),
-                        "status": "recognized"
+                        "status": "low_confidence"
                     })
-                else:
-                    detections.append({
-                        "id": f"unrec-{i}-{int(time.time()*1000)}",
-                        "label": "Face Detected",
-                        "confidence": f"{conf * 100:.1f}%",
-                        "confidence_score": conf,
-                        "x": round(x_pct, 1),
-                        "y": round(y_pct, 1),
-                        "w": round(w_pct, 1),
-                        "h": round(h_pct, 1),
-                        "status": "unrecognized"
-                    })
-        except Exception as ex:
-            print(f"YOLO detection exception: {ex}")
+                    continue
+
+                attendance_state = "marked_now"
+                stored_score = real_score
+                # Mark present in database session with REAL face-matching cosine similarity
+                if session and session.status in ("ACTIVE", "REVIEW"):
+                    rec = db.query(Attendance).filter(
+                        Attendance.session_id == session.session_id,
+                        Attendance.student_id == student_id
+                    ).first()
+                    if not rec:
+                        rec = Attendance(
+                            session_id=session.session_id,
+                            student_id=student_id,
+                            status="PRESENT",
+                            source="FACE",
+                            confidence_score=real_score,
+                            marked_at=datetime.now(timezone.utc)
+                        )
+                        db.add(rec)
+                        db.commit()
+                        attendance_state = "marked_now"
+                    elif rec.status == "PRESENT":
+                        attendance_state = "already_marked"
+                        if rec.confidence_score is not None:
+                            stored_score = round(float(rec.confidence_score), 4)
+                    else:
+                        rec.status = "PRESENT"
+                        rec.source = "FACE"
+                        rec.confidence_score = real_score
+                        rec.marked_at = datetime.now(timezone.utc)
+                        db.commit()
+                        attendance_state = "marked_now"
+
+                detections.append({
+                    "id": f"det-{i}-{int(time.time()*1000)}",
+                    "student_id": student_id,
+                    "name": student_name,
+                    "roll_number": roll_number,
+                    "label": f"{student_name} [{roll_number}]",
+                    "confidence": f"{stored_score * 100:.1f}%",
+                    "confidence_score": stored_score,
+                    "attendance_state": attendance_state,
+                    "message": "Already Marked" if attendance_state == "already_marked" else "Attendance Marked",
+                    "x": round(x_pct, 1),
+                    "y": round(y_pct, 1),
+                    "w": round(w_pct, 1),
+                    "h": round(h_pct, 1),
+                    "status": "recognized"
+                })
+            else:
+                detections.append({
+                    "id": f"unrec-{i}-{int(time.time()*1000)}",
+                    "label": "Face Detected",
+                    "confidence": f"{det_conf * 100:.1f}%",
+                    "confidence_score": round(det_conf, 4),
+                    "x": round(x_pct, 1),
+                    "y": round(y_pct, 1),
+                    "w": round(w_pct, 1),
+                    "h": round(h_pct, 1),
+                    "status": "unrecognized"
+                })
+    except Exception as ex:
+        print(f"Face detection exception: {ex}")
 
     return {
         "status": "success",
@@ -1236,12 +1547,14 @@ def direct_yolo_match(data: YoloDirectMatch, db: Session = Depends(get_db)):
             student_id=student.student_id,
             status="PRESENT",
             source="FACE",
+            confidence_score=round(float(data.confidence), 4),
             marked_at=datetime.now(timezone.utc)
         )
         db.add(rec)
     else:
         rec.status = "PRESENT"
         rec.source = "FACE"
+        rec.confidence_score = round(float(data.confidence), 4)
         rec.marked_at = datetime.now(timezone.utc)
     db.commit()
 
@@ -1786,11 +2099,16 @@ def quick_create_teacher(body: QuickTeacherCreate, db: Session = Depends(get_db)
     created_user = None
     if body.create_login and body.login_username and body.login_password:
         u_name = body.login_username.strip().lower()
+        pw = body.login_password.strip()
+        if len(u_name) < 3:
+            raise HTTPException(status_code=422, detail='Username must be at least 3 characters')
+        if not 6 <= len(pw) <= 128:
+            raise HTTPException(status_code=422, detail='Password must contain 6 to 128 characters')
         if db.query(UserAccount).filter(UserAccount.username == u_name).first():
             raise HTTPException(status_code=409, detail=f'Username {u_name} already exists')
         acc = UserAccount(
             username=u_name,
-            password_hash=hash_password(body.login_password.strip()),
+            password_hash=hash_password(pw),
             role='TEACHER',
             teacher_id=new_t.teacher_id,
             is_active=True
@@ -1815,24 +2133,36 @@ class CreateAccountDirect(BaseModel):
 @router.post('/api/admin/accounts/create-user')
 def create_account_direct(body: CreateAccountDirect, db: Session = Depends(get_db)):
     u_name = body.username.strip().lower()
+    role = body.role.strip().upper()
+    pw = body.password.strip()
+
+    if role not in ('ADMIN', 'TEACHER'):
+        raise HTTPException(status_code=422, detail='Role must be ADMIN or TEACHER')
     if not u_name or len(u_name) < 3:
         raise HTTPException(status_code=422, detail='Username must be at least 3 characters')
-    if len(body.password.strip()) < 6:
-        raise HTTPException(status_code=422, detail='Password must contain at least 6 characters')
+    if not 6 <= len(pw) <= 128:
+        raise HTTPException(status_code=422, detail='Password must contain 6 to 128 characters')
 
     if db.query(UserAccount).filter(UserAccount.username == u_name).first():
         raise HTTPException(status_code=409, detail=f'Username "{u_name}" already exists')
 
-    if body.role == 'TEACHER' and body.teacher_id:
+    linked_teacher_id = None
+    if role == 'TEACHER':
+        if not body.teacher_id:
+            raise HTTPException(status_code=422, detail='A faculty member must be selected for a TEACHER account')
+        teacher = db.get(Teacher, body.teacher_id)
+        if not teacher:
+            raise HTTPException(status_code=404, detail='Selected faculty member not found')
         existing_t = db.query(UserAccount).filter(UserAccount.teacher_id == body.teacher_id).first()
         if existing_t:
             raise HTTPException(status_code=409, detail='This teacher already has a login account')
+        linked_teacher_id = body.teacher_id
 
     acc = UserAccount(
         username=u_name,
-        password_hash=hash_password(body.password.strip()),
-        role=body.role.upper(),
-        teacher_id=body.teacher_id if body.role == 'TEACHER' else None,
+        password_hash=hash_password(pw),
+        role=role,
+        teacher_id=linked_teacher_id,
         is_active=True
     )
     db.add(acc)

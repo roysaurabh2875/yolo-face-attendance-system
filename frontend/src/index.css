@@ -1,11 +1,61 @@
 @import "tailwindcss";
 
+@theme {
+  --color-primary: #3B665F;
+  --color-on-primary: #FFFFFF;
+  --color-primary-container: #CCFBF1;
+  --color-on-primary-container: #224E47;
+  --color-secondary: #0F766E;
+  --color-on-secondary: #FFFFFF;
+  --color-secondary-container: #CCFBF1;
+  --color-on-secondary-container: #134E4A;
+  --color-tertiary: #675E3B;
+  --color-on-tertiary: #FFFFFF;
+  --color-tertiary-container: #FFF1C3;
+  --color-on-tertiary-container: #4F4725;
+  --color-success: #0F766E;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #CCFBF1;
+  --color-on-success-container: #134E4A;
+  --color-warning: #B45309;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #FEF3C7;
+  --color-on-warning-container: #78350F;
+  --color-error: #BA1A1A;
+  --color-on-error: #FFFFFF;
+  --color-error-container: #FFDAD6;
+  --color-on-error-container: #93000A;
+  --color-background: #F9F9F8;
+  --color-on-background: #1A1C1B;
+  --color-surface: #F9F9F8;
+  --color-surface-container-lowest: #FFFFFF;
+  --color-surface-container-low: #F3F4F2;
+  --color-surface-container: #EDEEEC;
+  --color-surface-container-high: #E8E8E7;
+  --color-surface-container-highest: #E2E3E1;
+  --color-on-surface: #1A1C1B;
+  --color-on-surface-variant: #404846;
+  --color-outline: #717976;
+  --color-outline-variant: #D5DDD9;
+  --color-inverse-surface: #1A2422;
+  --color-inverse-on-surface: #F0F1EF;
+
+  --font-display: "Fraunces", Georgia, serif;
+  --font-headline: "Fraunces", Georgia, serif;
+  --font-title: "Inter", system-ui, -apple-system, sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, sans-serif;
+  --font-label: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
 @layer base {
   body {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+    background-color: #F9F9F8;
+    color: #1A1C1B;
   }
   code, kbd, samp, pre, .font-mono {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
     font-feature-settings: "tnum" 1;
   }
 }

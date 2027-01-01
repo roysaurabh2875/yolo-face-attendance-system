@@ -2,7 +2,7 @@
 from datetime import datetime, timezone, date
 
 from sqlalchemy import (
-    String, Integer, Date, DateTime,
+    String, Integer, Float, Date, DateTime,
     ForeignKey, UniqueConstraint, Text
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -165,6 +165,9 @@ class Attendance(Base):
     )
     source: Mapped[str] = mapped_column(
         String(20), default="FACE"
+    )
+    confidence_score: Mapped[float | None] = mapped_column(
+        Float, nullable=True
     )
     marked_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now

@@ -1,5 +1,6 @@
 @echo off
 title AI Face Attendance - Bulk Student Enrollment
+set "ROOT_DIR=%~dp0.."
 echo ============================================================
 echo   AI Face Attendance System - Bulk Student Enrollment
 echo ============================================================
@@ -19,10 +20,10 @@ echo.
 echo Running AI Bulk Face Extraction and Database Enrollment...
 echo.
 
-if exist "%~dp0.venv_new\Scripts\python.exe" (
-    "%~dp0.venv_new\Scripts\python.exe" "%~dp0ai\enrollment\bulk_enroll_all.py"
+if exist "%ROOT_DIR%\.venv_new\Scripts\python.exe" (
+    "%ROOT_DIR%\.venv_new\Scripts\python.exe" "%ROOT_DIR%\ai\enrollment\bulk_enroll_all.py"
 ) else (
-    "%~dp0.venv\Scripts\python.exe" "%~dp0ai\enrollment\bulk_enroll_all.py"
+    "%ROOT_DIR%\.venv\Scripts\python.exe" "%ROOT_DIR%\ai\enrollment\bulk_enroll_all.py"
 )
 
 echo.

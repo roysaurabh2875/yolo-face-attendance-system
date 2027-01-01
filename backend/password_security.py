@@ -21,9 +21,9 @@ def hash_password(password: str) -> str:
     if not isinstance(password, str):
         raise ValueError("Password must be a string")
 
-    if not 12 <= len(password) <= 128:
+    if not 6 <= len(password) <= 128:
         raise ValueError(
-            "Password must contain 12 to 128 characters"
+            "Password must contain 6 to 128 characters"
         )
 
     return password_hasher.hash(password)

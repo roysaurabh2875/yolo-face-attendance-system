@@ -199,6 +199,13 @@ export const api = {
   },
 
   // 4. Session Operations (Batch-Aware)
+  async getSessionOptions(): Promise<{
+    batches: any[];
+    subjects: Array<{ subject_id: number; code: string; name: string }>;
+  }> {
+    return request('/api/sessions/options');
+  },
+
   async getActiveSession(batchId?: number | null, subjectCode?: string): Promise<SessionDataResponse> {
     const params = new URLSearchParams();
     if (batchId != null) params.set('batch_id', String(batchId));
@@ -211,6 +218,8 @@ export const api = {
     batch_id?: number | null;
     session_id?: number;
     subject_code?: string;
+    session_date?: string;
+    time_slot?: string;
   }): Promise<{ status: string; session_status: string; session_id: number; batch_id?: number | null }> {
     return request('/api/sessions/start-active', {
       method: 'POST',
@@ -314,13 +323,51 @@ export const api = {
     return request<any[]>('/api/audit-logs');
   },
 
-  // 7. YOLO Face Detection from Webcam Frame
+  // 7. YOLO / Face Recognition from Webcam Frame
+  async warmupScanner(): Promise<{ ready: boolean }> {
+    return request<{ ready: boolean }>('/api/yolo/warmup', { method: 'POST' });
+  },
+
   async detectFrame(imageBase64: string, sessionId?: string): Promise<YoloDetectionResult> {
     return request<YoloDetectionResult>('/api/yolo/detect-frame', {
       method: 'POST',
       body: JSON.stringify({
         image: imageBase64,
         session_id: sessionId,
+      }),
+    });
+  },
+
+  async testScannerFrame(
+    imageBase64: string,
+    minConfidence = 0.5
+  ): Promise<{
+    status: string;
+    face_count: number;
+    inference_ms: number;
+    threshold: number;
+    detections: Array<{
+      id: string;
+      student_id?: string;
+      name?: string;
+      roll_number?: string;
+      department?: string;
+      photo_url?: string;
+      label: string;
+      confidence: string;
+      confidence_score: number;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      status: 'recognized' | 'unrecognized';
+    }>;
+  }> {
+    return request('/api/yolo/test-frame', {
+      method: 'POST',
+      body: JSON.stringify({
+        image: imageBase64,
+        min_confidence: minConfidence,
       }),
     });
   },

@@ -295,7 +295,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ onOpenDetails }) => {
 
           <div className="pt-4 border-t border-slate-100 text-[11px] text-slate-500 flex justify-between font-mono">
             <span>Room: 301 (Academic Block 3)</span>
-            <span className="text-emerald-700 font-semibold">Faculty: Dr. Priya Sharma</span>
           </div>
         </div>
       </div>

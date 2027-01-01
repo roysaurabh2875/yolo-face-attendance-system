@@ -208,8 +208,7 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
       'Time Slot',
       'Attendance Status',
       'Verification Source',
-      'Verification Time',
-      'Faculty Incharge'
+      'Verification Time'
     ];
 
     const rows = exportList.map((r) => [
@@ -224,8 +223,7 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
       `"${session.time_slot}"`,
       `"${r.status.toUpperCase()}"`,
       `"${r.source || 'SYSTEM'}"`,
-      `"${r.timestamp || '—'}"`,
-      `"${session.teacher_name}"`
+      `"${r.timestamp || '—'}"`
     ]);
 
     const csvContent = [headers.join(','), ...rows.map((row) => row.join(','))].join('\r\n');
@@ -328,11 +326,8 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900 leading-tight">
-                Posted Attendance Records & Official Registers
+                Posted Attendance
               </h1>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Archived and sealed attendance records posted by faculty. Download verified class sheets, present rosters, and university exam registers.
-              </p>
             </div>
           </div>
         </div>
@@ -349,19 +344,8 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
         </div>
       </div>
 
-      {/* Institutional Policy Notice */}
-      <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl flex items-start gap-3">
-        <ShieldCheck className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
-        <div className="text-xs text-blue-950">
-          <p className="font-bold">Official Academic Download Policy</p>
-          <p className="mt-0.5 text-blue-800 leading-relaxed">
-            Attendance sheets and CSV reports are generated and downloadable <strong>only after the attendance session has been formally posted and sealed</strong> by faculty. Active scanning sessions cannot be exported to prevent incomplete academic filings.
-          </p>
-        </div>
-      </div>
-
       {/* Metric Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs">
           <span className="text-xs font-bold text-slate-500 uppercase tracking-wider block">
             Posted Sessions
@@ -407,24 +391,6 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
           <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex justify-between">
             <span>Biometric Enrolled</span>
             <span className="font-semibold text-emerald-700">100% ArcFace</span>
-          </div>
-        </div>
-
-        <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs">
-          <span className="text-xs font-bold text-slate-500 uppercase tracking-wider block">
-            Instructor Incharge
-          </span>
-          <div className="mt-3">
-            <p className="text-sm font-bold text-slate-900 truncate">
-              {currentTeacher?.name || 'Dr. Priya Sharma'}
-            </p>
-            <p className="text-xs text-slate-500 font-mono mt-0.5">
-              EMP-FAC-001 · CSE
-            </p>
-          </div>
-          <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex justify-between">
-            <span>Authorized Faculty</span>
-            <span className="font-semibold text-blue-700">SU-1 Incharge</span>
           </div>
         </div>
       </div>
@@ -547,8 +513,6 @@ export const PostedAttendanceView: React.FC<PostedAttendanceViewProps> = ({ onOp
                       </span>
                       <span>·</span>
                       <span>Class: <strong className="text-slate-700">{session.class_name} ({session.section})</strong></span>
-                      <span>·</span>
-                      <span>Faculty: <strong className="text-slate-700">{session.teacher_name}</strong></span>
                     </div>
                   </div>
 

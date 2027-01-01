@@ -53,6 +53,7 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [rangeStart, setRangeStart] = useState('');
   const [rangeEnd, setRangeEnd] = useState('');
+  const [showAllPickerRows, setShowAllPickerRows] = useState(false);
 
   // Quick view modal
   const [viewingBatch, setViewingBatch] = useState<{ batch: Batch; members: Student[] } | null>(null);
@@ -87,27 +88,65 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
     );
   }, [batches, searchBatch]);
 
+  const sortedRollNumbers = useMemo(() => {
+    return Array.from(new Set(students.map((s) => s.rollNumber))).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true })
+    );
+  }, [students]);
+
   const filteredPickerStudents = useMemo(() => {
-    const q = studentQuery.trim().toLowerCase();
+    const rawQuery = studentQuery.trim().toLowerCase();
+    // Support multi-term search separated by commas, semicolons, or newlines
+    const multiTerms = rawQuery
+      .split(/[,;\n]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+
     return students.filter((st) => {
       if (showSelectedOnly && !selectedIds.has(st.id)) return false;
       if (filterBranch !== 'ALL' && (st.department || '') !== filterBranch) return false;
       if (filterSection !== 'ALL' && (st.section || '') !== filterSection) return false;
       if (filterBatch === 'UNASSIGNED') {
-        if ((st.batchCodes && st.batchCodes.length > 0)) return false;
+        if (st.batchCodes && st.batchCodes.length > 0) return false;
       } else if (filterBatch !== 'ALL') {
         if (!(st.batchCodes || []).includes(filterBatch)) return false;
       }
-      if (q) {
-        return (
-          st.rollNumber.toLowerCase().includes(q) ||
-          st.name.toLowerCase().includes(q) ||
-          (st.department || '').toLowerCase().includes(q)
+      if (multiTerms.length > 0) {
+        const roll = st.rollNumber.toLowerCase();
+        const name = st.name.toLowerCase();
+        const dept = (st.department || '').toLowerCase();
+        return multiTerms.some(
+          (term) => roll.includes(term) || name.includes(term) || dept.includes(term)
         );
       }
       return true;
     });
   }, [students, studentQuery, filterBranch, filterSection, filterBatch, showSelectedOnly, selectedIds]);
+
+  const rangeBounds = useMemo(() => {
+    const start = rangeStart.trim().toUpperCase();
+    const end = rangeEnd.trim().toUpperCase();
+    if (!start || !end) return null;
+    const lo = start <= end ? start : end;
+    const hi = start <= end ? end : start;
+    return { lo, hi };
+  }, [rangeStart, rangeEnd]);
+
+  const rangeMatchedStudents = useMemo(() => {
+    if (!rangeBounds) return [];
+    const { lo, hi } = rangeBounds;
+    return students.filter((s) => {
+      const r = s.rollNumber.toUpperCase();
+      return r >= lo && r <= hi;
+    });
+  }, [students, rangeBounds]);
+
+  const allFilteredSelected = useMemo(() => {
+    return (
+      filteredPickerStudents.length > 0 &&
+      filteredPickerStudents.every((s) => selectedIds.has(s.id))
+    );
+  }, [filteredPickerStudents, selectedIds]);
 
   const openCreateModal = () => {
     setEditingBatch(null);
@@ -123,6 +162,7 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
     setShowSelectedOnly(false);
     setRangeStart('');
     setRangeEnd('');
+    setShowAllPickerRows(false);
     setShowModal(true);
   };
 
@@ -139,6 +179,7 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
     setShowSelectedOnly(false);
     setRangeStart('');
     setRangeEnd('');
+    setShowAllPickerRows(false);
     setShowModal(true);
     setLoadingModal(true);
 
@@ -181,11 +222,19 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
   };
 
   const selectAllFiltered = () => {
+    if (filteredPickerStudents.length === 0) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       filteredPickerStudents.forEach((s) => next.add(s.id));
       return next;
     });
+    addToast('success', 'Students Added', `Selected ${filteredPickerStudents.length} matching student(s).`);
+  };
+
+  const selectAllStudents = () => {
+    if (students.length === 0) return;
+    setSelectedIds(new Set(students.map((s) => s.id)));
+    addToast('success', 'All Students Added', `Selected all ${students.length} student(s).`);
   };
 
   const deselectFiltered = () => {
@@ -197,28 +246,32 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
   };
 
   const addRollRange = () => {
-    const start = rangeStart.trim().toUpperCase();
-    const end = rangeEnd.trim().toUpperCase();
-    if (!start || !end) {
+    if (!rangeBounds) {
       addToast('warning', 'Enter both roll numbers', 'Provide a start and end roll number.');
       return;
     }
-    const lo = start <= end ? start : end;
-    const hi = start <= end ? end : start;
-    const matched = students.filter((s) => {
-      const r = s.rollNumber.toUpperCase();
-      return r >= lo && r <= hi;
-    });
-    if (matched.length === 0) {
+    const { lo, hi } = rangeBounds;
+    if (rangeMatchedStudents.length === 0) {
       addToast('warning', 'No matching students', `No students found between ${lo} and ${hi}.`);
       return;
     }
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      matched.forEach((s) => next.add(s.id));
+      rangeMatchedStudents.forEach((s) => next.add(s.id));
       return next;
     });
-    addToast('success', 'Range Added', `Added ${matched.length} student(s) from ${lo} to ${hi}.`);
+    addToast('success', 'Range Added', `Added ${rangeMatchedStudents.length} student(s) from ${lo} to ${hi}.`);
+  };
+
+  const removeRollRange = () => {
+    if (!rangeBounds || rangeMatchedStudents.length === 0) return;
+    const { lo, hi } = rangeBounds;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      rangeMatchedStudents.forEach((s) => next.delete(s.id));
+      return next;
+    });
+    addToast('info', 'Range Removed', `Removed ${rangeMatchedStudents.length} student(s) from ${lo} to ${hi}.`);
   };
 
   const handleSaveBatch = async (e: React.FormEvent) => {
@@ -486,16 +539,42 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
               {/* Picker Filter Bar */}
               <div className="px-5 py-3 bg-slate-950/60 border-b border-slate-800 space-y-2.5 shrink-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative flex-1 min-w-[200px]">
+                  <div className="relative flex-1 min-w-[220px]">
                     <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                     <input
                       type="text"
                       value={studentQuery}
                       onChange={(e) => setStudentQuery(e.target.value)}
-                      placeholder="Search roll number or student name..."
-                      className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white placeholder-slate-400 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          selectAllFiltered();
+                        }
+                      }}
+                      placeholder="Search roll number, name, or comma-separated list..."
+                      className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white placeholder-slate-400 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
                     />
+                    {studentQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setStudentQuery('')}
+                        title="Clear search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
+                  {studentQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={selectAllFiltered}
+                      disabled={filteredPickerStudents.length === 0}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 border border-emerald-500/40 text-xs font-semibold disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      + Add Search ({filteredPickerStudents.length})
+                    </button>
+                  )}
                   <select
                     value={filterBranch}
                     onChange={(e) => setFilterBranch(e.target.value)}
@@ -551,18 +630,37 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-[11px] text-slate-400">Quick Range:</span>
+                    <datalist id="batch-roll-options">
+                      {sortedRollNumbers.map((rn) => (
+                        <option key={rn} value={rn} />
+                      ))}
+                    </datalist>
                     <input
                       type="text"
+                      list="batch-roll-options"
                       value={rangeStart}
                       onChange={(e) => setRangeStart(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addRollRange();
+                        }
+                      }}
                       placeholder="25951A0501"
                       className="w-28 px-2 py-1 rounded bg-slate-800 border border-slate-700 text-[11px] font-mono text-white"
                     />
                     <span className="text-slate-500">to</span>
                     <input
                       type="text"
+                      list="batch-roll-options"
                       value={rangeEnd}
                       onChange={(e) => setRangeEnd(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addRollRange();
+                        }
+                      }}
                       placeholder="25951A0540"
                       className="w-28 px-2 py-1 rounded bg-slate-800 border border-slate-700 text-[11px] font-mono text-white"
                     />
@@ -571,11 +669,27 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
                       onClick={addRollRange}
                       className="px-2.5 py-1 rounded bg-blue-600/30 hover:bg-blue-600/50 text-blue-200 border border-blue-500/40 text-[11px] font-semibold cursor-pointer"
                     >
-                      + Add Range
+                      + Add Range{rangeBounds ? ` (${rangeMatchedStudents.length})` : ''}
                     </button>
+                    {rangeBounds && rangeMatchedStudents.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={removeRollRange}
+                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px] font-semibold cursor-pointer"
+                      >
+                        − Remove
+                      </button>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={selectAllStudents}
+                      className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Select All ({students.length})
+                    </button>
                     <button
                       type="button"
                       onClick={selectAllFiltered}
@@ -616,7 +730,20 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
                   <table className="w-full text-xs text-left">
                     <thead className="bg-slate-800 text-slate-400 uppercase text-[10px] font-bold sticky top-0 z-10">
                       <tr>
-                        <th className="py-2.5 px-4 w-10"></th>
+                        <th className="py-2.5 px-4 w-10">
+                          <button
+                            type="button"
+                            onClick={() => (allFilteredSelected ? deselectFiltered() : selectAllFiltered())}
+                            title={allFilteredSelected ? 'Deselect all filtered' : 'Select all filtered'}
+                            className="flex items-center justify-center cursor-pointer"
+                          >
+                            {allFilteredSelected ? (
+                              <CheckSquare className="w-4 h-4 text-amber-400" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-500 hover:text-slate-300" />
+                            )}
+                          </button>
+                        </th>
                         <th className="py-2.5 px-3">Student</th>
                         <th className="py-2.5 px-3">Roll Number</th>
                         <th className="py-2.5 px-3">Branch</th>
@@ -625,7 +752,10 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800">
-                      {filteredPickerStudents.slice(0, 300).map((st) => {
+                      {(showAllPickerRows
+                        ? filteredPickerStudents
+                        : filteredPickerStudents.slice(0, 300)
+                      ).map((st) => {
                         const checked = selectedIds.has(st.id);
                         return (
                           <tr
@@ -689,9 +819,18 @@ export const AdminBatchesSection: React.FC<AdminBatchesSectionProps> = ({
                     </tbody>
                   </table>
                 )}
-                {filteredPickerStudents.length > 300 && (
-                  <div className="p-3 text-center text-[11px] text-amber-300 bg-amber-500/10 border-t border-amber-500/20">
-                    Showing first 300 of {filteredPickerStudents.length} filtered students. Refine search/filters to view others, or use "Select Filtered" to select all {filteredPickerStudents.length}.
+                {!showAllPickerRows && filteredPickerStudents.length > 300 && (
+                  <div className="p-3 text-center text-[11px] text-amber-300 bg-amber-500/10 border-t border-amber-500/20 flex flex-wrap items-center justify-center gap-3">
+                    <span>
+                      Showing first 300 of {filteredPickerStudents.length} filtered students.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllPickerRows(true)}
+                      className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 font-semibold cursor-pointer"
+                    >
+                      Show All {filteredPickerStudents.length}
+                    </button>
                   </div>
                 )}
               </div>

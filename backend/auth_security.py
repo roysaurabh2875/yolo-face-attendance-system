@@ -13,33 +13,37 @@ from fastapi.security import (
 )
 from sqlalchemy.orm import Session
 
-from backend.database import get_db
+from backend.database import get_db, PRIVATE_DIR, PROJECT_DIR
 from backend.auth_models import UserAccount
 
 
-ALGORITHM = "HS256"
-ACCESS_TOKEN_MINUTES = 30
-ISSUER = "face-attendance-api"
-AUDIENCE = "face-attendance-users"
+ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256").strip()
+ACCESS_TOKEN_MINUTES = int(os.getenv("JWT_ACCESS_TOKEN_MINUTES", "30"))
+ISSUER = os.getenv("JWT_ISSUER", "face-attendance-api").strip()
+AUDIENCE = os.getenv("JWT_AUDIENCE", "face-attendance-users").strip()
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_jwt_secret():
-    private_dir = (
-        Path(os.environ.get("LOCALAPPDATA", ""))
-        / "FaceAttendancePrivate"
-    )
-    project_dir = Path(__file__).resolve().parent.parent
+    # 1. Preferred: environment variable (from .env or deployment secrets manager)
+    env_secret = (os.getenv("JWT_SECRET_KEY") or os.getenv("JWT_SECRET") or "").strip()
+    if env_secret:
+        if len(env_secret) < 64:
+            raise RuntimeError(
+                "JWT_SECRET_KEY is too short. Provide at least 64 characters."
+            )
+        return env_secret
 
-    secret_path = private_dir / "jwt_secret.key"
+    # 2. Legacy fallback: key file in private dir or project root
+    secret_path = PRIVATE_DIR / "jwt_secret.key"
     if not secret_path.is_file():
-        secret_path = project_dir / "jwt_secret.key"
+        secret_path = PROJECT_DIR / "jwt_secret.key"
 
     if not secret_path.is_file():
         raise RuntimeError(
-            "JWT signing key is missing. "
-            "Checked FaceAttendancePrivate and project directory."
+            "JWT signing key is missing. Set JWT_SECRET_KEY in .env "
+            "or provide jwt_secret.key."
         )
 
     secret = secret_path.read_text(

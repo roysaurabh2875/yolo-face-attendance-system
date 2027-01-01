@@ -11,20 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.database import get_db
+from backend.database import get_db, PRIVATE_DIR
 from backend.models import Student, AttendanceSession, Attendance
 from backend.roster_service import (
     get_session_roster,
     student_in_session_roster,
 )
-
-
-PRIVATE_DIR = (
-    Path(os.environ["LOCALAPPDATA"])
-    / "FaceAttendancePrivate"
-)
-
-load_dotenv(PRIVATE_DIR / "database.env")
 
 SCANNER_KEY = (os.getenv("SCANNER_API_KEY") or "").strip()
 

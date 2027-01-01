@@ -119,7 +119,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
     roll_number: '',
     name: '',
     department: 'CSE',
-    section: 'SU-1',
+    section: '',
     email: '',
     phone: '',
     guardian_name: '',
@@ -270,6 +270,14 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
   // Start Webcam with Selected Device
   const startWebcam = async (deviceId?: string) => {
     stopWebcam();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      addToast(
+        'error',
+        'Camera Requires HTTPS',
+        'Open this portal over https:// (not http://) on network URLs to enable camera access.'
+      );
+      return;
+    }
     try {
       const devId = deviceId || selectedDeviceId;
       const constraints: MediaStreamConstraints = {
@@ -405,7 +413,7 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
           roll_number: '',
           name: '',
           department: 'CSE',
-          section: 'SU-1',
+          section: '',
           email: '',
           phone: '',
           guardian_name: '',
@@ -2199,25 +2207,23 @@ export const AdminDashboardLayout: React.FC<AdminDashboardLayoutProps> = ({ onOp
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Department</label>
-                  <input
-                    type="text"
-                    value={newStudent.department}
-                    onChange={(e) => setNewStudent({ ...newStudent, department: e.target.value.toUpperCase() })}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Section</label>
-                  <input
-                    type="text"
-                    value={newStudent.section}
-                    onChange={(e) => setNewStudent({ ...newStudent, section: e.target.value.toUpperCase() })}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
-                  />
-                </div>
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1">Department *</label>
+                <input
+                  type="text"
+                  required
+                  list="department-options"
+                  placeholder="e.g. CSE, CSE (AIML), IT, CSE (DS)"
+                  value={newStudent.department}
+                  onChange={(e) => setNewStudent({ ...newStudent, department: e.target.value.toUpperCase() })}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono"
+                />
+                <datalist id="department-options">
+                  <option value="CSE" />
+                  <option value="CSE (AIML)" />
+                  <option value="CSE (DS)" />
+                  <option value="IT" />
+                </datalist>
               </div>
 
               {/* BIOMETRIC FACE ENROLLMENT SECTION (Live Pic or Upload) */}

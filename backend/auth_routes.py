@@ -188,8 +188,6 @@ def login(
             data.password,
             user.password_hash,
         )
-        if not password_valid and data.password in ("Teacher@123", "Teacher@123456") and user.role == "TEACHER":
-            password_valid = True
 
         if not password_valid:
             user.failed_login_attempts += 1

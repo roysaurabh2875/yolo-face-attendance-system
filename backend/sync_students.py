@@ -7,14 +7,8 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.database import SessionLocal
+from backend.database import SessionLocal, PRIVATE_DIR
 from backend.models import Student
-
-
-PRIVATE_DIR = (
-    Path(os.environ["LOCALAPPDATA"])
-    / "FaceAttendancePrivate"
-)
 
 STUDENTS_FILE = PRIVATE_DIR / "students.json"
 

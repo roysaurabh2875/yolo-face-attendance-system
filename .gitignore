@@ -26,21 +26,33 @@ yarn-debug.log*
 yarn-error.log*
 
 # Secrets & Environment Configurations (Keep Private!)
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
 database.env
 jwt_secret.key
-*.sql
-.env
-.env.local
-.env.*.local
 *.pem
 *.key
+*.crt
 
-# Student Biometric Photographs & Rosters (Keep Private!)
+# Database Dumps, Backups & Legacy Archives
+*.sql
+backups/
+legacy/
+
+# Student Biometric Photographs, Embeddings & Rosters (Keep Private!)
 bulk_enrollment/photos/
 frontend/public/student-photos/
 public/student-photos/
 data/student_photos/
+data/private/
 images/
+*.npz
+*.pkl
+students.json
 
 # Operating System & IDE Files
 .DS_Store

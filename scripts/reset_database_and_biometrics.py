@@ -8,6 +8,7 @@ import os
 import sys
 import shutil
 import json
+import getpass
 from pathlib import Path
 from datetime import datetime, timezone
 import numpy as np
@@ -19,19 +20,24 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-PRIVATE_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "FaceAttendancePrivate"
+from backend.database import PRIVATE_DIR
 
-env_path = PRIVATE_DIR / "database.env"
-if not env_path.is_file():
-    env_path = BASE_DIR / "database.env"
+# Load unified .env first, then legacy fallbacks
+if (BASE_DIR / ".env").is_file():
+    load_dotenv(BASE_DIR / ".env")
+if (BASE_DIR / "database.env").is_file():
+    load_dotenv(BASE_DIR / "database.env", override=False)
+if (PRIVATE_DIR / "database.env").is_file():
+    load_dotenv(PRIVATE_DIR / "database.env", override=False)
 
-load_dotenv(str(env_path))
-
-DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
-DB_USER = os.getenv("DB_USER", "root")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "Saurabh@2875")
-DB_NAME = os.getenv("DB_NAME", "face_attendance")
+DB_HOST = os.getenv("DB_HOST", "127.0.0.1").strip()
+DB_USER = os.getenv("DB_USER", "root").strip()
+DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+DB_NAME = os.getenv("DB_NAME", "face_attendance").strip()
 DB_PORT = int(os.getenv("DB_PORT", 3306))
+
+if not DB_PASSWORD:
+    DB_PASSWORD = getpass.getpass(f"MySQL password for {DB_USER}@{DB_HOST}: ")
 
 # Import password hashing from backend
 from backend.password_security import hash_password
@@ -140,33 +146,35 @@ def reset_database():
         VALUES (1, 'EMP-FAC-001', 'Dr. Priya Sharma', 'CSE', 'dr.sharma@college.edu', 1);
     """)
 
-    # Clean Accounts
+    # Clean Accounts (credentials read from .env or prompted interactively; never hardcoded)
     print("[-] Creating clean user accounts...")
     now = datetime.now(timezone.utc)
 
-    # 1. Primary Administrator (admin / Admin@123456)
-    admin_pw_hash = hash_password("Admin@123456")
+    admin_user = (os.getenv("SEED_ADMIN_USERNAME") or "admin").strip().lower()
+    admin_pw = os.getenv("SEED_ADMIN_PASSWORD") or getpass.getpass(
+        f"Set password for ADMIN account '{admin_user}': "
+    )
+    if len(admin_pw) < 6:
+        raise ValueError("ADMIN password must be at least 6 characters.")
+    admin_pw_hash = hash_password(admin_pw)
     cursor.execute("""
         INSERT INTO user_accounts (username, password_hash, role, teacher_id, is_active, created_at, updated_at, token_version, failed_login_attempts)
-        VALUES ('admin', %s, 'ADMIN', NULL, 1, %s, %s, 1, 0);
-    """, (admin_pw_hash, now, now))
-    print("    Created ADMIN account: admin / Admin@123456")
+        VALUES (%s, %s, 'ADMIN', NULL, 1, %s, %s, 1, 0);
+    """, (admin_user, admin_pw_hash, now, now))
+    print(f"    Created ADMIN account: {admin_user}")
 
-    # 2. Personal Administrator (saurabh2875 / Saurabh@2875)
-    saurabh_pw_hash = hash_password("Saurabh@2875")
+    faculty_user = (os.getenv("SEED_FACULTY_USERNAME") or "faculty001").strip().lower()
+    faculty_pw = os.getenv("SEED_FACULTY_PASSWORD") or getpass.getpass(
+        f"Set password for TEACHER account '{faculty_user}': "
+    )
+    if len(faculty_pw) < 6:
+        raise ValueError("TEACHER password must be at least 6 characters.")
+    faculty_pw_hash = hash_password(faculty_pw)
     cursor.execute("""
         INSERT INTO user_accounts (username, password_hash, role, teacher_id, is_active, created_at, updated_at, token_version, failed_login_attempts)
-        VALUES ('saurabh2875', %s, 'ADMIN', NULL, 1, %s, %s, 1, 0);
-    """, (saurabh_pw_hash, now, now))
-    print("    Created ADMIN account: saurabh2875 / Saurabh@2875")
-
-    # 3. Clean Faculty Account (faculty001 / Faculty@123456)
-    faculty_pw_hash = hash_password("Faculty@123456")
-    cursor.execute("""
-        INSERT INTO user_accounts (username, password_hash, role, teacher_id, is_active, created_at, updated_at, token_version, failed_login_attempts)
-        VALUES ('faculty001', %s, 'TEACHER', 1, 1, %s, %s, 1, 0);
-    """, (faculty_pw_hash, now, now))
-    print("    Created TEACHER account: faculty001 / Faculty@123456 (Linked to Dr. Priya Sharma)")
+        VALUES (%s, %s, 'TEACHER', 1, 1, %s, %s, 1, 0);
+    """, (faculty_user, faculty_pw_hash, now, now))
+    print(f"    Created TEACHER account: {faculty_user}")
 
     # 4. Teaching assignment
     cursor.execute("""
@@ -185,9 +193,5 @@ if __name__ == "__main__":
     reset_biometric_files()
     reset_database()
     print("=" * 60)
-    print("System has been cleanly purged!")
-    print("Login accounts created:")
-    print("  1. Admin:   admin       / Admin@123456")
-    print("  2. Admin:   saurabh2875 / Saurabh@2875")
-    print("  3. Teacher: faculty001  / Faculty@123456")
+    print("System has been cleanly purged and accounts initialized.")
     print("=" * 60)

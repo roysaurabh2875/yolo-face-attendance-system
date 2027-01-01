@@ -7,6 +7,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from contextlib import asynccontextmanager
+import threading
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -35,26 +37,57 @@ from backend.combined_export_routes import router as combined_export_router
 from backend.auth_routes import router as auth_router, login, LoginRequest
 from backend.account_routes import router as account_router
 from backend.teacher_dashboard_routes import router as teacher_dashboard_router
-from backend.live_api_routes import router as live_api_router
+from backend.live_api_routes import (
+    router as live_api_router,
+    ensure_attendance_confidence_column,
+    warmup_ai_models,
+)
 from backend.batch_routes import router as batch_router, ensure_batch_schema
 
-# Ensure batch tables & attendance_sessions.batch_id column exist
+# Ensure batch tables, attendance_sessions.batch_id, and attendance.confidence_score exist
 try:
     ensure_batch_schema()
 except Exception as _ex:
     print(f"Warning: ensure_batch_schema deferred: {_ex}")
 
+try:
+    ensure_attendance_confidence_column()
+except Exception as _ex:
+    print(f"Warning: ensure_attendance_confidence_column deferred: {_ex}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Pre-warm AI recognition model & embeddings in background so the first camera scan is instant
+    threading.Thread(target=warmup_ai_models, daemon=True).start()
+    yield
+
+
+_enable_docs = os.getenv("ENABLE_API_DOCS", "true").strip().lower() in ("1", "true", "yes")
+_is_prod = os.getenv("APP_ENV", "development").strip().lower() == "production"
+
 app = FastAPI(
     title="YOLO Face Scanner Attendance System API",
     description="Full-stack AI biometric face recognition attendance API with MySQL persistence",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
 )
 
-# Enable CORS for Vite frontend and local dev
+# Configure CORS from environment (comma-separated origins in CORS_ORIGINS)
+_raw_cors = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,https://localhost:5173,http://127.0.0.1:5173,https://127.0.0.1:5173",
+).strip()
+_cors_origins = [o.strip() for o in _raw_cors.split(",") if o.strip()]
+_allow_wildcard = "*" in _cors_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"] if _allow_wildcard else _cors_origins,
+    allow_credentials=not _allow_wildcard,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -109,4 +142,6 @@ def database_health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend.main:app", host="0.0.0.0", port=8000, reload=True)
+    _host = os.getenv("HOST", "0.0.0.0").strip()
+    _port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("backend.main:app", host=_host, port=_port, reload=not _is_prod)
